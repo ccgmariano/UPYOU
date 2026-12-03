@@ -1,4 +1,4 @@
-// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual)
+// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet)
 
 const TEL_LAYERS_STORAGE_KEY = 'upyou_telemetry_layers_v2';
 
@@ -18,6 +18,13 @@ let telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, origStart:
 let telRenderMeta = null;
 let telTouchSelectMode = false;
 let telHoverIdx = null;
+
+// Estado do Mapa Leaflet
+let telMapInstance = null;
+let telMapRouteLayer = null;
+let telMapSelectionLayer = null;
+let telMapMarkersLayer = null;
+let telMapLastStateKey = '';
 
 const LAYER_META = [
   { key: 'alt', label: 'Altimetria (m)', color: '#94a3b8' },
@@ -494,6 +501,130 @@ function getSanitizedStream(act) {
   });
 }
 
+// Módulo de Mapa Leaflet integrado à Aba Telemetria
+function ensureLeafletLoaded() {
+  return new Promise((resolve) => {
+    if (window.L) return resolve(true);
+
+    if (!document.getElementById('leafletCss')) {
+      const link = document.createElement('link');
+      link.id = 'leafletCss';
+      link.rel = 'stylesheet';
+      link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+      document.head.appendChild(link);
+    }
+
+    const existingScript = document.getElementById('leafletJs');
+    if (existingScript) {
+      existingScript.addEventListener('load', () => resolve(Boolean(window.L)));
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.id = 'leafletJs';
+    script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    script.onload = () => resolve(Boolean(window.L));
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+  });
+}
+
+function ensureTelemetryMapContainer() {
+  const canvas = document.getElementById('telemetriaCanvas');
+  if (!canvas) return null;
+
+  let box = document.getElementById('telMapContainer');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'telMapContainer';
+    box.style.cssText = 'margin-top: 14px; background: #0a0e17; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; overflow: hidden; height: 290px; position: relative;';
+    const anchor = document.getElementById('telAuditCard') || canvas.parentNode;
+    if (anchor === canvas.parentNode) {
+      canvas.parentNode.insertBefore(box, canvas.nextSibling);
+    } else {
+      anchor.parentNode.insertBefore(box, anchor.nextSibling);
+    }
+  }
+  return box;
+}
+
+function extractLatLngPoints(stream) {
+  if (!Array.isArray(stream)) return [];
+  const pts = [];
+  for (let i = 0; i < stream.length; i++) {
+    const p = stream[i];
+    const lat = p.lat ?? p.latitude;
+    const lng = p.lng ?? p.lon ?? p.longitude;
+    if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng) && (Math.abs(lat) > 0.01 || Math.abs(lng) > 0.01)) {
+      pts.push({ idx: i, lat, lng });
+    }
+  }
+  return pts;
+}
+
+window.updateTelemetryMap = async function() {
+  const box = ensureTelemetryMapContainer();
+  if (!box || !telRenderMeta) return;
+
+  const { act, stream, isIndoor } = telRenderMeta;
+  const actKey = act ? (act.garminId || act.file || `${act.date}_${act.name}`) : 'none';
+  const stateKey = `${actKey}|${telSelection.startIdx}|${telSelection.endIdx}|${stream ? stream.length : 0}`;
+  if (stateKey === telMapLastStateKey) return;
+  telMapLastStateKey = stateKey;
+
+  const gpsPts = isIndoor ? [] : extractLatLngPoints(stream);
+
+  if (gpsPts.length < 2) {
+    if (telMapInstance) {
+      telMapInstance.remove();
+      telMapInstance = null;
+      telMapRouteLayer = null;
+      telMapSelectionLayer = null;
+      telMapMarkersLayer = null;
+    }
+    box.innerHTML = `<div style="height:100%; display:flex; align-items:center; justify-content:center; color:#64748b; font-size:0.8rem;">${isIndoor ? 'Rolo indoor: sem rota GPS.' : 'Coordenadas GPS não disponíveis nesta atividade.'}</div>`;
+    return;
+  }
+
+  const ok = await ensureLeafletLoaded();
+  if (!ok || !window.L) {
+    box.innerHTML = `<div style="height:100%; display:flex; align-items:center; justify-content:center; color:#94a3b8; font-size:0.8rem;">Não foi possível carregar o mapa.</div>`;
+    return;
+  }
+
+  if (!telMapInstance || !box.contains(telMapInstance.getContainer())) {
+    box.innerHTML = '<div id="telLeafletMap" style="width:100%; height:100%;"></div>';
+    telMapInstance = L.map('telLeafletMap', { zoomControl: true, attributionControl: false });
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(telMapInstance);
+    telMapRouteLayer = L.polyline([], { color: '#38bdf8', weight: 3, opacity: 0.85 }).addTo(telMapInstance);
+    telMapSelectionLayer = L.polyline([], { color: '#34d399', weight: 5, opacity: 1 }).addTo(telMapInstance);
+    telMapMarkersLayer = L.layerGroup().addTo(telMapInstance);
+  }
+
+  const latLngs = gpsPts.map(p => [p.lat, p.lng]);
+  telMapRouteLayer.setLatLngs(latLngs);
+  telMapMarkersLayer.clearLayers();
+
+  L.circleMarker(latLngs[0], { radius: 5, color: '#10b981', fillColor: '#10b981', fillOpacity: 1 }).addTo(telMapMarkersLayer);
+  L.circleMarker(latLngs[latLngs.length - 1], { radius: 5, color: '#ef4444', fillColor: '#ef4444', fillOpacity: 1 }).addTo(telMapMarkersLayer);
+
+  const hasSel = telSelection.startIdx !== null && telSelection.endIdx !== null && telSelection.endIdx > telSelection.startIdx;
+  if (hasSel) {
+    const selCoords = gpsPts
+      .filter(p => p.idx >= telSelection.startIdx && p.idx <= telSelection.endIdx)
+      .map(p => [p.lat, p.lng]);
+    telMapSelectionLayer.setLatLngs(selCoords);
+    if (selCoords.length > 1) {
+      telMapInstance.fitBounds(L.latLngBounds(selCoords), { padding: [20, 20] });
+    }
+  } else {
+    telMapSelectionLayer.setLatLngs([]);
+    telMapInstance.fitBounds(L.latLngBounds(latLngs), { padding: [18, 18] });
+  }
+
+  setTimeout(() => telMapInstance && telMapInstance.invalidateSize(), 60);
+};
+
 window.initTelemetriaTab = function() {
   loadSavedTelemetryLayers();
   renderTelemetryLayerButtons();
@@ -579,6 +710,7 @@ function drawTelemetryFrame() {
     ctx.font = '13px Inter, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('Telemetria detalhada não disponível para esta atividade.', w / 2, h / 2);
+    if (typeof window.updateTelemetryMap === 'function') window.updateTelemetryMap();
     return;
   }
 
@@ -835,6 +967,9 @@ function drawTelemetryFrame() {
     ctx.stroke();
     ctx.restore();
   }
+
+  // Atualiza o mapa Leaflet apenas quando muda a atividade ou a seleção
+  if (typeof window.updateTelemetryMap === 'function') window.updateTelemetryMap();
 }
 
 function updateTelemetryAuditAndNeonCards(act, stream, isIndoor, stepSecs = 15) {

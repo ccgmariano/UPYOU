@@ -1,4 +1,4 @@
-// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet OSM Escuro)
+// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet OSM Escuro + Painel Lateral Unificado)
 
 const TEL_LAYERS_STORAGE_KEY = 'upyou_telemetry_layers_v2';
 
@@ -72,8 +72,8 @@ function formatDurationShort(totalSecs) {
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = s % 60;
-  if (h > 0) return `${h}h${String(m).padStart(2, '0')}m`;
-  if (m > 0) return sec > 0 ? `${m}m${String(sec).padStart(2, '0')}s` : `${m}m`;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(sec).padStart(2, '0')}s`;
+  if (m > 0) return sec > 0 ? `${m}m ${String(sec).padStart(2, '0')}s` : `${m}m`;
   return `${sec}s`;
 }
 
@@ -92,6 +92,42 @@ function clearTelSelection() {
 window.clearTelemetrySelection = function() {
   clearTelSelection();
   renderTelemetriaChart();
+};
+
+// Abre uma atividade específica diretamente na aba Telemetria (chamado pelo Histórico)
+window.openActivityInTelemetry = function(idxOrKey) {
+  if (typeof dbActivities === 'undefined' || dbActivities.length === 0) return;
+
+  let targetIdx = -1;
+  if (typeof idxOrKey === 'number' && idxOrKey >= 0 && idxOrKey < dbActivities.length) {
+    targetIdx = idxOrKey;
+  } else if (idxOrKey !== undefined && idxOrKey !== null) {
+    const keyStr = String(idxOrKey);
+    targetIdx = dbActivities.findIndex(a => {
+      const uKey = typeof window.getActivityUniqueKey === 'function'
+        ? window.getActivityUniqueKey(a)
+        : String(a.garminId || a.file || `${a.date}_${a.name}`);
+      return uKey === keyStr || String(a.garminId) === keyStr;
+    });
+  }
+
+  if (targetIdx === -1) targetIdx = dbActivities.length - 1;
+
+  currentTelRideIndex = targetIdx;
+  clearTelSelection();
+  telHoverIdx = null;
+  hideTelemetryTooltip();
+
+  if (typeof window.triggerNavByTab === 'function') {
+    window.triggerNavByTab('telemetriaTab');
+  } else if (typeof window.switchDashboardTab === 'function') {
+    const btn = document.querySelector('.tab-btn[data-tab="telemetriaTab"]');
+    window.switchDashboardTab('telemetriaTab', btn);
+  } else {
+    initTelemetriaTab();
+  }
+
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 };
 
 window.toggleTelTouchSelectMode = function() {
@@ -1048,9 +1084,15 @@ function updateTelemetryAuditAndNeonCards(act, stream, isIndoor, stepSecs = 15) 
   const displayNp = hasSelection
     ? (cntPwr > 0 ? Math.round(Math.pow(sumPwr4 / cntPwr, 0.25)) : displayPwr)
     : (hasReal ? (rm.np || realAvg) : (em?.np || estAvg));
+  const displayVi = hasSelection
+    ? (displayPwr > 0 ? (displayNp / displayPwr).toFixed(2) : '--')
+    : (m.vi ? m.vi.toFixed(2) : '--');
   const displayHr = hasSelection
     ? (cntHr > 0 ? Math.round(sumHr / cntHr) : 0)
     : (m.avgHr || 0);
+  const displayDrift = (!hasSelection && m.drift !== null && m.drift !== undefined)
+    ? `${m.drift.toFixed(1)}%`
+    : 'N/A';
   const displaySpd = hasSelection
     ? (cntSpd > 0 ? (sumSpd / cntSpd).toFixed(1) : '0.0')
     : (m.avgSpeed || '0.0');
@@ -1064,7 +1106,7 @@ function updateTelemetryAuditAndNeonCards(act, stream, isIndoor, stepSecs = 15) 
     ? ((slice[0].sec !== undefined && slice[slice.length - 1].sec !== undefined && slice[slice.length - 1].sec > slice[0].sec)
       ? (slice[slice.length - 1].sec - slice[0].sec)
       : (telSelection.endIdx - telSelection.startIdx) * stepSecs)
-    : (stream.length > 0 && stream[stream.length - 1].sec ? stream[stream.length - 1].sec : stream.length * stepSecs);
+    : (m.movingSecs || m.totalSecs || (stream.length > 0 && stream[stream.length - 1].sec ? stream[stream.length - 1].sec : stream.length * stepSecs));
 
   if (kpiCol) {
     const cards = [];
@@ -1081,50 +1123,47 @@ function updateTelemetryAuditAndNeonCards(act, stream, isIndoor, stepSecs = 15) 
       `);
     }
 
-    if (telActiveLayers.pReal || telActiveLayers.pEst) {
-      cards.push(`
-        <div class="neon-kpi-card green">
-          <div class="neon-kpi-label">${hasReal && telActiveLayers.pReal ? 'POTÊNCIA REAL' : 'POTÊNCIA SIMULADA'}</div>
-          <div class="neon-kpi-main neon-green">${displayPwr} <span>W</span></div>
-          <div class="neon-kpi-sub">NP ${displayNp}W${hasReal && estAvg > 0 ? ` | Sim ${estAvg}W` : ''}</div>
-        </div>
-      `);
-    }
+    cards.push(`
+      <div class="neon-kpi-card green">
+        <div class="neon-kpi-label">${hasReal ? 'POTÊNCIA MÉD / NP' : 'POTÊNCIA SIMULADA'}</div>
+        <div class="neon-kpi-main neon-green">${displayPwr} <span>W</span> <span style="font-size:0.85rem; color:#38bdf8; font-weight:600;">/ ${displayNp}W</span></div>
+        <div class="neon-kpi-sub">${hasReal && estAvg > 0 ? `Simulada: ${estAvg}W` : 'Estimativa aerodinâmica'}</div>
+      </div>
+    `);
 
-    if (telActiveLayers.hr) {
-      const hrSub = hasSelection
-        ? `Máx: ${maxHrSeg > 0 ? maxHrSeg + ' bpm' : '--'}`
-        : `VI: ${m.vi ? m.vi.toFixed(2) : '--'} | Drift: ${m.drift !== null && m.drift !== undefined ? m.drift.toFixed(1) + '%' : 'N/A'}`;
-      cards.push(`
-        <div class="neon-kpi-card red">
-          <div class="neon-kpi-label">FREQ. CARDÍACA</div>
-          <div class="neon-kpi-main neon-red">${displayHr} <span>bpm</span></div>
-          <div class="neon-kpi-sub">${hrSub}</div>
-        </div>
-      `);
-    }
+    cards.push(`
+      <div class="neon-kpi-card yellow">
+        <div class="neon-kpi-label">VARIABILIDADE (VI)</div>
+        <div class="neon-kpi-main neon-yellow">${displayVi}</div>
+        <div class="neon-kpi-sub">Cardiac Drift: <strong style="color:#34d399;">${displayDrift}</strong></div>
+      </div>
+    `);
 
-    if (telActiveLayers.spd || telActiveLayers.wind) {
-      cards.push(`
-        <div class="neon-kpi-card cyan">
-          <div class="neon-kpi-label">VELOCIDADE &amp; VENTO</div>
-          <div class="neon-kpi-main neon-cyan">${displaySpd} <span>km/h</span></div>
-          <div class="neon-kpi-sub">Vento: ${avgWind > 0 ? '+' : ''}${avgWind} km/h</div>
-        </div>
-      `);
-    }
+    cards.push(`
+      <div class="neon-kpi-card red">
+        <div class="neon-kpi-label">FREQ. CARDÍACA</div>
+        <div class="neon-kpi-main neon-red">${displayHr > 0 ? displayHr : '--'} <span>bpm</span></div>
+        <div class="neon-kpi-sub">${maxHrSeg > 0 ? `Máx: ${maxHrSeg} bpm` : 'Sem sensor de FC'}</div>
+      </div>
+    `);
 
-    if (telActiveLayers.cad) {
-      cards.push(`
-        <div class="neon-kpi-card yellow">
-          <div class="neon-kpi-label">CADÊNCIA MÉDIA</div>
-          <div class="neon-kpi-main neon-yellow">${displayCad > 0 ? displayCad : '--'} <span>rpm</span></div>
-          <div class="neon-kpi-sub">Dist: ${segDist} km</div>
-        </div>
-      `);
-    }
+    cards.push(`
+      <div class="neon-kpi-card cyan">
+        <div class="neon-kpi-label">DISTÂNCIA / VELOCIDADE</div>
+        <div class="neon-kpi-main neon-cyan">${segDist} <span>km</span></div>
+        <div class="neon-kpi-sub">${displaySpd} km/h${!isIndoor ? ` &bull; Vento ${avgWind > 0 ? '+' : ''}${avgWind} km/h` : ''}</div>
+      </div>
+    `);
 
-    if (telActiveLayers.alt && !isIndoor && isFinite(minAltSeg)) {
+    cards.push(`
+      <div class="neon-kpi-card" style="border-left-color:#a855f7;">
+        <div class="neon-kpi-label">TEMPO / CADÊNCIA</div>
+        <div class="neon-kpi-main" style="color:#e2e8f0; font-size:1.15rem;">${formatDurationShort(segSecs)}</div>
+        <div class="neon-kpi-sub">${displayCad > 0 ? `${displayCad} rpm` : 'Sem sensor de cadência'}</div>
+      </div>
+    `);
+
+    if (!isIndoor && isFinite(minAltSeg)) {
       cards.push(`
         <div class="neon-kpi-card" style="border-left-color:#94a3b8;">
           <div class="neon-kpi-label">ALTIMETRIA</div>

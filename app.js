@@ -12,6 +12,7 @@ const TELEMETRY_STORE = "telemetryStore";
 const GARMIN_API_URL = "https://garmin-webhook-731921508137.us-central1.run.app";
 
 const CURRENT_DATA_SCHEMA_VERSION = 4;
+const CURRENT_TELEMETRY_VERSION = 2;
 
 // --- AUTO-AJUSTE DA ORDEM DAS TABS POR FREQUÊNCIA DE ACESSO ---
 function getTabUsageStorageKey() {
@@ -462,22 +463,30 @@ window.loadTelemetryForActivityOnDemand = async function(act) {
   const uKey = typeof window.getActivityUniqueKey === 'function' ? window.getActivityUniqueKey(act) : String(act.garminId || act.file);
 
   // 1. Checa o IndexedDB local primeiro (zero Egress)
+  let localStream = null;
   try {
     const db = await initDB();
     const tx = db.transaction(TELEMETRY_STORE, "readonly");
     const store = tx.objectStore(TELEMETRY_STORE);
-    const localStream = await new Promise(resolve => {
+    localStream = await new Promise(resolve => {
       const req = store.get(`${currentUserId}_${uKey}`);
       req.onsuccess = () => resolve(req.result && Array.isArray(req.result.stream) ? req.result.stream : null);
       req.onerror = () => resolve(null);
     });
     if (localStream && localStream.length > 0) {
-      act.telemetry15s = localStream;
-      return act.telemetry15s;
+      const needsGpsRefresh = (act.telemetryVersion || 0) >= CURRENT_TELEMETRY_VERSION &&
+        !act.estMetrics?.isIndoorTrainer &&
+        !localStream[0]?.indoor &&
+        !localStream.some(p => typeof p.lat === 'number' && Math.abs(p.lat) > 0.01);
+
+      if (!needsGpsRefresh) {
+        act.telemetry15s = localStream;
+        return act.telemetry15s;
+      }
     }
   } catch (e) {}
 
-  // 2. Só baixa do Supabase Storage se não existir localmente (e já salva no cache)
+  // 2. Baixa do Supabase Storage se não existir localmente ou se o cache local for anterior ao GPS
   if (typeof window.downloadTelemetryStreamFromSupabase === 'function') {
     const cloudStream = await window.downloadTelemetryStreamFromSupabase(uKey);
     if (Array.isArray(cloudStream) && cloudStream.length > 0) {
@@ -490,6 +499,11 @@ window.loadTelemetryForActivityOnDemand = async function(act) {
       } catch (e) {}
       return act.telemetry15s;
     }
+  }
+
+  if (localStream && localStream.length > 0) {
+    act.telemetry15s = localStream;
+    return act.telemetry15s;
   }
 
   return [];
@@ -638,8 +652,9 @@ async function syncWithGarminCloud() {
       const hasValidPwr = baseM && baseM.avgPwr > 10;
       const hasValidDisp = baseM && baseM.dispWindows && Array.isArray(baseM.dispWindows[5]) && baseM.dispWindows[5].length > 0;
       const hasValidTel = existingAct && (existingAct.hasSavedTelemetry || (Array.isArray(existingAct.telemetry15s) && existingAct.telemetry15s.length > 2));
+      const hasLatestTelVer = existingAct && (existingAct.telemetryVersion || 0) >= CURRENT_TELEMETRY_VERSION;
 
-      if (existingIdx === -1 || !hasValidPwr || !hasValidDisp || !hasValidTel) {
+      if (existingIdx === -1 || !hasValidPwr || !hasValidDisp || !hasValidTel || !hasLatestTelVer) {
         const detailRes = await fetch(`${GARMIN_API_URL}?google_id=${encodeURIComponent(currentUserId)}&id=${encodeURIComponent(item.id)}&t=${Date.now()}`);
         if (detailRes.ok) {
           const garminJson = await detailRes.json();
@@ -882,6 +897,7 @@ async function parseGarminJsonToActivity(data, fallbackId) {
     estMetrics,
     telemetry15s,
     hasSavedTelemetry: telemetry15s.length > 0,
+    telemetryVersion: CURRENT_TELEMETRY_VERSION,
     dateObj,
     source: 'garmin'
   };
@@ -990,7 +1006,7 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
             const { realMetrics, estMetrics, telemetry15s } = await buildDualMetricsFromRecords(records, dateObj);
             const activeMetrics = realMetrics || estMetrics;
             if (activeMetrics) {
-              const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, hasSavedTelemetry: telemetry15s.length > 0, dateObj, source: 'strava' };
+              const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, hasSavedTelemetry: telemetry15s.length > 0, telemetryVersion: CURRENT_TELEMETRY_VERSION, dateObj, source: 'strava' };
               existingByKey.set(getKey(actObj), actObj);
               importedZipActs.push(actObj);
             }

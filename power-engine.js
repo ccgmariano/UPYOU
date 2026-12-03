@@ -1,4 +1,4 @@
-// Motor Físico, Biométrico, Integração Meteorológica ERA5, Telemetria 15s (com Cadência RPM) e Auto-Calibrador
+// Motor Físico, Biométrico, Integração Meteorológica ERA5, Telemetria 15s (com Cadência RPM e GPS) e Auto-Calibrador
 
 window.userPowerConfig = {
   bikeType: 'road',
@@ -358,7 +358,7 @@ window.calculateBearingDeg = function(lat1, lon1, lat2, lon2) {
   return (brng + 360) % 360;
 };
 
-// --- MOTOR FÍSICO + TELEMETRIA 15s (INCLUINDO CADÊNCIA RPM) ---
+// --- MOTOR FÍSICO + TELEMETRIA 15s (INCLUINDO CADÊNCIA RPM E GPS) ---
 window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDateObj) {
   if (!records || records.length === 0) return { simRecords: [], telemetry15s: [], isIndoor: false };
   const cfg = window.userPowerConfig;
@@ -536,10 +536,11 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
     simRecords[i] = { ...r, power: Math.round(totalWatts) };
   }
 
-  // Série de Telemetria Compacta a cada 15 Segundos (Extraindo e agregando Cadência RPM!)
+  // Série de Telemetria Compacta a cada 5s (com Cadência RPM e Coordenadas GPS)
   const telemetry15s = [];
   let accDt = 0, sumPReal = 0, sumPEst = 0, sumHr = 0, cntHr = 0, sumCad = 0, cntCad = 0, sumSpd = 0, sumAlt = 0, cntAlt = 0, sumWind = 0, sumGrade = 0;
   let lastDistMeters = 0;
+  let lastLat = null, lastLon = null;
 
   for (let i = 0; i < n; i++) {
     const rOrig = records[i];
@@ -558,7 +559,6 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
       sumHr += rOrig.hr * dt;
       cntHr += dt;
     }
-    // Coleta cadência real do sensor ou de propriedades alternativas
     const cadVal = rOrig.cad || rOrig.cadence || 0;
     if (cadVal > 15 && cadVal < 185) {
       sumCad += cadVal * dt;
@@ -569,9 +569,13 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
       cntAlt += dt;
     }
     if (rOrig.distance > lastDistMeters) lastDistMeters = rOrig.distance;
+    if (!isIndoor && rOrig.lat && rOrig.lon && Math.abs(rOrig.lat) > 0.01 && Math.abs(rOrig.lon) > 0.01) {
+      lastLat = rOrig.lat;
+      lastLon = rOrig.lon;
+    }
 
     if (accDt >= 5) {
-      telemetry15s.push({
+      const ptObj = {
         km: parseFloat((lastDistMeters / 1000).toFixed(2)),
         sec: rOrig.timestamp - startTs,
         alt: cntAlt > 0 ? Math.round(sumAlt / cntAlt) : 0,
@@ -583,7 +587,12 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
         wind: parseFloat((sumWind / accDt).toFixed(1)),
         grade: parseFloat(((sumGrade / accDt) * 100).toFixed(1)),
         indoor: isIndoor
-      });
+      };
+      if (!isIndoor && lastLat !== null && lastLon !== null) {
+        ptObj.lat = parseFloat(lastLat.toFixed(5));
+        ptObj.lng = parseFloat(lastLon.toFixed(5));
+      }
+      telemetry15s.push(ptObj);
       accDt = 0; sumPReal = 0; sumPEst = 0; sumHr = 0; cntHr = 0; sumCad = 0; cntCad = 0; sumSpd = 0; sumAlt = 0; cntAlt = 0; sumWind = 0; sumGrade = 0;
     }
   }

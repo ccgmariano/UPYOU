@@ -1,4 +1,4 @@
-// Módulo da Aba "As Suas Pedaladas" (Paginação Rápida para Alta Performance e Exclusão Segura por Chave Única)
+// Módulo da Aba "Histórico" (Cards com Miniatura SVG da Rota, Acesso Direto à Telemetria e Paginação Rápida)
 
 let tableVisibleLimit = 60;
 
@@ -10,17 +10,159 @@ window.getActivityUniqueKey = function(act) {
   return `${act.date}_${act.name}_${t}`;
 };
 
+function formatHistoryDuration(totalSecs) {
+  const s = Math.max(0, Math.round(totalSecs || 0));
+  if (s === 0) return '--';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m ${String(sec).padStart(2, '0')}s`;
+  return `${sec}s`;
+}
+
+function extractMiniRouteFromStream(stream, maxPoints = 36) {
+  if (!Array.isArray(stream) || stream.length < 2) return null;
+  if (stream[0]?.indoor) return [];
+
+  const valid = [];
+  for (let i = 0; i < stream.length; i++) {
+    const p = stream[i];
+    const lat = p.lat ?? p.latitude;
+    const lng = p.lng ?? p.lon ?? p.longitude;
+    if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng) && (Math.abs(lat) > 0.01 || Math.abs(lng) > 0.01)) {
+      valid.push([lat, lng]);
+    }
+  }
+  if (valid.length < 2) return null;
+  if (valid.length <= maxPoints) return valid;
+
+  const sampled = [];
+  const step = (valid.length - 1) / (maxPoints - 1);
+  for (let i = 0; i < maxPoints; i++) {
+    sampled.push(valid[Math.round(i * step)]);
+  }
+  return sampled;
+}
+
+function buildMiniRouteSvg(coords, isIndoor = false, strokeColor = '#38bdf8') {
+  if (isIndoor) {
+    return `<div class="history-thumb-placeholder"><span>INDOOR</span></div>`;
+  }
+  if (!Array.isArray(coords) || coords.length < 2) {
+    return `<div class="history-thumb-placeholder"><span>SEM GPS</span></div>`;
+  }
+
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  coords.forEach(([lat, lng]) => {
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+    if (lng < minLng) minLng = lng;
+    if (lng > maxLng) maxLng = lng;
+  });
+
+  const w = 84, h = 58, pad = 7;
+  const midLatRad = ((minLat + maxLat) / 2) * (Math.PI / 180);
+  const cosLat = Math.max(0.2, Math.cos(midLatRad));
+
+  const spanLng = Math.max(1e-5, (maxLng - minLng) * cosLat);
+  const spanLat = Math.max(1e-5, maxLat - minLat);
+  const scale = Math.min((w - pad * 2) / spanLng, (h - pad * 2) / spanLat);
+
+  const offsetX = (w - spanLng * scale) / 2;
+  const offsetY = (h - spanLat * scale) / 2;
+
+  const pts = coords.map(([lat, lng]) => {
+    const x = offsetX + ((lng - minLng) * cosLat) * scale;
+    const y = h - offsetY - (lat - minLat) * scale;
+    return [x.toFixed(1), y.toFixed(1)];
+  });
+
+  const polyStr = pts.map(p => `${p[0]},${p[1]}`).join(' ');
+  const start = pts[0];
+  const end = pts[pts.length - 1];
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" class="history-route-svg" aria-hidden="true">
+      <polyline points="${polyStr}" fill="none" stroke="${strokeColor}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+      <circle cx="${start[0]}" cy="${start[1]}" r="2.6" fill="#10b981" />
+      <circle cx="${end[0]}" cy="${end[1]}" r="2.6" fill="#ef4444" />
+    </svg>
+  `;
+}
+
+async function hydrateVisibleMiniRoutesFromLocalDB(visibleActs) {
+  if (typeof initDB !== 'function' || typeof currentUserId === 'undefined' || !currentUserId) return;
+  const pending = visibleActs.filter(a => !Array.isArray(a.miniRoute) && !a.estMetrics?.isIndoorTrainer);
+  if (pending.length === 0) return;
+
+  try {
+    const db = await initDB();
+    if (!db.objectStoreNames.contains('telemetryStore')) return;
+    const tx = db.transaction('telemetryStore', 'readonly');
+    const store = tx.objectStore('telemetryStore');
+
+    pending.forEach(act => {
+      const uKey = window.getActivityUniqueKey(act);
+      const req = store.get(`${currentUserId}_${uKey}`);
+      req.onsuccess = () => {
+        const stream = req.result && Array.isArray(req.result.stream) ? req.result.stream : null;
+        if (!stream || stream.length < 2) return;
+
+        const isIndoor = Boolean(stream[0]?.indoor);
+        const coords = extractMiniRouteFromStream(stream);
+        if (isIndoor) {
+          act.miniRoute = [];
+        } else if (coords && coords.length >= 2) {
+          act.miniRoute = coords;
+        } else {
+          return;
+        }
+
+        const safeAttr = uKey.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const thumbEl = document.querySelector(`.history-thumb[data-ukey="${safeAttr}"]`);
+        if (thumbEl) {
+          const isStruct = act.metrics && act.metrics.avgPwr > 0 && act.metrics.vi > 0 && act.metrics.vi <= 1.10;
+          thumbEl.innerHTML = buildMiniRouteSvg(act.miniRoute, isIndoor, isStruct ? '#34d399' : '#38bdf8');
+        }
+      };
+    });
+  } catch (e) {}
+}
+
+function ensureHistoryCardsContainer() {
+  const tableTab = document.getElementById('tableTab');
+  if (!tableTab) return null;
+
+  const oldWrapper = tableTab.querySelector('.table-wrapper');
+  if (oldWrapper) oldWrapper.style.display = 'none';
+
+  let listEl = document.getElementById('historyCardsList');
+  if (!listEl) {
+    listEl = document.createElement('div');
+    listEl.id = 'historyCardsList';
+    listEl.className = 'history-cards-list';
+    const pagBox = document.getElementById('tablePaginationBox');
+    if (pagBox && pagBox.parentNode === tableTab) {
+      tableTab.insertBefore(listEl, pagBox);
+    } else {
+      tableTab.appendChild(listEl);
+    }
+  }
+  return listEl;
+}
+
 window.renderSummaryTable = function() {
-  const tbody = document.getElementById('summaryBody');
   const summaryArea = document.getElementById('summaryArea');
   const pagBox = document.getElementById('tablePaginationBox');
-  if (!tbody || !summaryArea) return;
+  const listEl = ensureHistoryCardsContainer();
+  if (!listEl || !summaryArea) return;
 
   summaryArea.style.display = 'block';
-  tbody.innerHTML = '';
+  listEl.innerHTML = '';
 
   if (typeof dbActivities === 'undefined' || dbActivities.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#94a3b8; padding: 20px;">Nenhuma pedalada encontrada.</td></tr>';
+    listEl.innerHTML = '<div class="history-empty">Nenhuma pedalada encontrada.</div>';
     if (pagBox) pagBox.innerHTML = '';
     return;
   }
@@ -32,59 +174,105 @@ window.renderSummaryTable = function() {
 
   slice.forEach((act) => {
     const m = act.metrics || {};
-    const tr = document.createElement('tr');
     const uKey = window.getActivityUniqueKey(act);
-    const safeKey = uKey.replace(/'/g, "\\'");
+    const safeKey = uKey.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
     const isGarmin = act.source === 'garmin' || String(act.file || '').startsWith('garmin_') || Boolean(act.garminId);
-    const garminBadge = isGarmin
-      ? `<span style="background:#0284c7; color:#fff; font-size:0.65rem; font-weight:bold; padding:2px 6px; border-radius:4px; margin-left:6px; vertical-align:middle;">GARMIN</span>`
-      : '';
+    const garminBadge = isGarmin ? `<span class="history-badge garmin">GARMIN</span>` : '';
 
     const isEst = Boolean(m.isEstimated);
     const estBadge = (isEst && m.avgPwr > 0)
-      ? `<span style="color:#eab308; font-size:0.7rem; margin-left:4px;" title="Potência reconstruída pelo Motor Físico">~est</span>`
+      ? `<span class="history-est-tag" title="Potência reconstruída pelo Motor Físico">~est</span>`
       : '';
 
-    const pwrText = (m.avgPwr && m.avgPwr > 0)
-      ? `${m.avgPwr} W / <strong style="color:#a78bfa;">${m.np || m.avgPwr} W</strong>${estBadge}`
-      : `0 W`;
+    const pwrHtml = (m.avgPwr && m.avgPwr > 0)
+      ? `${m.avgPwr} W <span class="history-np">/ ${m.np || m.avgPwr} W</span>${estBadge}`
+      : `<span class="history-muted">--</span>`;
 
-    let profileBadge = `<span style="background:#1e293b; color:#64748b; padding:3px 8px; border-radius:4px; font-size:0.75rem;">S/ Dados</span>`;
+    const hrHtml = (m.avgHr && m.avgHr > 0)
+      ? `${m.avgHr} <small>bpm</small>`
+      : `<span class="history-muted">--</span>`;
+
+    const durSecs = m.movingSecs || m.totalSecs || 0;
+    const isStruct = m.avgPwr > 0 && m.vi > 0 && m.vi <= 1.10;
+
+    let profileBadge = '';
     if (m.avgPwr > 0 && m.vi > 0) {
-      if (m.vi <= 1.10) {
-        profileBadge = `<span style="background:#16a34a; color:#fff; padding:3px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">Estruturado</span>`;
-      } else {
-        profileBadge = `<span style="background:#475569; color:#f8fafc; padding:3px 8px; border-radius:4px; font-size:0.75rem;">Livre</span>`;
-      }
+      profileBadge = isStruct
+        ? `<span class="history-badge structured">Estruturado</span>`
+        : `<span class="history-badge free">Livre</span>`;
     }
 
-    tr.innerHTML = `
-      <td><strong>${act.date || '--'}</strong></td>
-      <td>${act.name || 'Pedalada'}${garminBadge}</td>
-      <td>${m.distKm || '0.00'} km</td>
-      <td>${pwrText}</td>
-      <td>${profileBadge}</td>
-      <td style="white-space: nowrap;">
-        <button class="btn" style="padding: 5px 10px; font-size: 0.78rem; margin: 0 4px 0 0;" onclick="showActivityDetailByKey('${safeKey}')">Detalhes</button>
-        <button class="btn btn-danger" style="padding: 5px 10px; font-size: 0.78rem; margin: 0; background: #dc2626; color: #fff;" onclick="deleteActivityByKey('${safeKey}')">Excluir</button>
-      </td>
+    const isIndoor = Boolean(act.estMetrics?.isIndoorTrainer) || (Array.isArray(act.telemetry15s) && act.telemetry15s[0]?.indoor);
+    if (!Array.isArray(act.miniRoute) && Array.isArray(act.telemetry15s) && act.telemetry15s.length > 1) {
+      const extracted = extractMiniRouteFromStream(act.telemetry15s);
+      if (extracted) act.miniRoute = extracted;
+    }
+
+    const thumbHtml = buildMiniRouteSvg(act.miniRoute, isIndoor, isStruct ? '#34d399' : '#38bdf8');
+
+    const card = document.createElement('div');
+    card.className = `history-card${isStruct ? ' is-structured' : ''}`;
+    card.onclick = () => window.openActivityFromHistory(uKey);
+
+    card.innerHTML = `
+      <div class="history-thumb" data-ukey="${uKey.replace(/"/g, '&quot;')}">
+        ${thumbHtml}
+      </div>
+
+      <div class="history-info">
+        <div class="history-date mono">${act.date || '--'}</div>
+        <div class="history-title-row">
+          <span class="history-name">${act.name || 'Pedalada'}</span>
+          ${garminBadge}
+          ${profileBadge}
+        </div>
+      </div>
+
+      <div class="history-metrics">
+        <div class="history-metric">
+          <span class="history-metric-label">DISTÂNCIA</span>
+          <span class="history-metric-val mono">${m.distKm || '0.00'} <small>km</small></span>
+        </div>
+        <div class="history-metric">
+          <span class="history-metric-label">TEMPO</span>
+          <span class="history-metric-val mono">${formatHistoryDuration(durSecs)}</span>
+        </div>
+        <div class="history-metric">
+          <span class="history-metric-label">POTÊNCIA (MÉD/NP)</span>
+          <span class="history-metric-val mono">${pwrHtml}</span>
+        </div>
+        <div class="history-metric">
+          <span class="history-metric-label">FC MÉDIA</span>
+          <span class="history-metric-val mono history-hr">${hrHtml}</span>
+        </div>
+      </div>
+
+      <div class="history-actions">
+        <button type="button" class="btn-telemetry" onclick="event.stopPropagation(); openActivityFromHistory('${safeKey}')">Telemetria</button>
+        <button type="button" class="btn-delete-icon" title="Excluir atividade" onclick="event.stopPropagation(); deleteActivityByKey('${safeKey}')">&#128465;</button>
+      </div>
     `;
 
-    fragment.appendChild(tr);
+    fragment.appendChild(card);
   });
 
-  tbody.appendChild(fragment);
+  listEl.appendChild(fragment);
+
+  // Carrega miniaturas SVG das atividades visíveis usando apenas o cache local (zero Egress)
+  hydrateVisibleMiniRoutesFromLocalDB(slice);
 
   if (pagBox) {
     if (sorted.length > tableVisibleLimit) {
       pagBox.innerHTML = `
-        <span style="font-size: 0.8rem; color: #94a3b8; margin-right: 12px;">Exibindo ${slice.length} de ${sorted.length} pedaladas</span>
-        <button class="btn" style="background: #1e293b; border: 1px solid #38bdf8; color: #38bdf8; padding: 6px 14px; font-size: 0.8rem;" onclick="loadMoreTableRows(100)">+ Mostrar mais 100</button>
-        <button class="btn" style="background: #334155; color: #cbd5e1; padding: 6px 14px; font-size: 0.8rem; margin-left: 6px;" onclick="loadMoreTableRows(99999)">Mostrar Todas</button>
+        <span style="font-size: 0.78rem; color: #94a3b8;">Exibindo ${slice.length} de ${sorted.length} pedaladas</span>
+        <div>
+          <button type="button" class="btn-cockpit outline" onclick="loadMoreTableRows(100)">+ Mostrar mais 100</button>
+          <button type="button" class="btn-cockpit ghost" style="margin-left: 6px;" onclick="loadMoreTableRows(99999)">Mostrar Todas</button>
+        </div>
       `;
     } else {
-      pagBox.innerHTML = `<span style="font-size: 0.78rem; color: #64748b;">Total de ${sorted.length} pedaladas exibidas</span>`;
+      pagBox.innerHTML = `<span style="font-size: 0.76rem; color: #64748b;">Total de ${sorted.length} pedaladas exibidas</span>`;
     }
   }
 };
@@ -94,70 +282,26 @@ window.loadMoreTableRows = function(increment) {
   window.renderSummaryTable();
 };
 
+window.openActivityFromHistory = function(uKey) {
+  if (typeof window.openActivityInTelemetry === 'function') {
+    window.openActivityInTelemetry(uKey);
+  }
+};
+
+// Compatibilidade com chamadas legadas: redireciona diretamente para a aba Telemetria
 window.showActivityDetailByKey = function(uKey) {
-  if (typeof dbActivities === 'undefined') return;
-  const idx = dbActivities.findIndex(a => window.getActivityUniqueKey(a) === uKey);
-  if (idx !== -1) window.showActivityDetail(idx);
+  window.openActivityFromHistory(uKey);
 };
 
 window.showActivityDetail = function(idx) {
-  if (typeof dbActivities === 'undefined' || !dbActivities[idx]) return;
-  const act = dbActivities[idx];
-  const m = act.metrics || {};
-
-  document.getElementById('summaryArea').style.display = 'none';
-  document.getElementById('detailArea').style.display = 'block';
-
-  document.getElementById('actTitle').innerText = `${act.date} — ${act.name}`;
-  document.getElementById('npVal').innerText = m.np ? `${m.np} W` : '--';
-  document.getElementById('viVal').innerText = m.vi ? m.vi.toFixed(2) : '--';
-
-  const structEl = document.getElementById('structureVal');
-  if (structEl) {
-    if (m.blocksCount && m.blocksCount > 0) {
-      structEl.innerHTML = `<span style="color:#22c55e; font-weight:bold;">${m.blocksCount} bloco(s) constante(s) ≥ 5 min</span> (Treino com controle de ritmo)`;
-    } else if (m.avgPwr > 0) {
-      structEl.innerHTML = `<span style="color:#94a3b8;">Pedalada livre / variável</span> (Sem blocos isocinéticos longos)`;
-    } else {
-      structEl.innerText = 'Sem dados de potência.';
-    }
-  }
-
-  const hrs = Math.floor((m.movingSecs || m.totalSecs || 0) / 3600);
-  const mins = Math.floor(((m.movingSecs || m.totalSecs || 0) % 3600) / 60);
-  const secs = Math.floor((m.movingSecs || m.totalSecs || 0) % 60);
-  document.getElementById('totalTime').innerText = `${hrs}h ${mins}m ${secs}s`;
-  document.getElementById('totalDist').innerText = `${m.distKm || '0.00'} km`;
-  document.getElementById('avgSpeed').innerText = `${m.avgSpeed || '0.0'} km/h`;
-  document.getElementById('avgPwr').innerText = `${m.avgPwr || 0} W`;
-  document.getElementById('avgHr').innerText = m.avgHr ? `${m.avgHr} bpm` : '--';
-  document.getElementById('avgCad').innerText = m.avgCad ? `${m.avgCad} rpm` : '--';
-
-  const driftEl = document.getElementById('driftVal');
-  if (driftEl) {
-    if (m.drift !== null && m.drift !== undefined) {
-      const dVal = parseFloat(m.drift).toFixed(1);
-      driftEl.style.color = m.drift <= 5.0 ? '#22c55e' : '#eab308';
-      driftEl.innerText = `${dVal}%`;
-    } else {
-      driftEl.style.color = '#94a3b8';
-      driftEl.innerText = 'N/A';
-    }
-  }
-
-  document.getElementById('mmp20Val').innerText = m.mmp20 ? `${m.mmp20} W (FTP est: ${Math.round(m.mmp20 * 0.95)} W)` : 'Menos de 20 min ou s/ dados';
-
-  const top4El = document.getElementById('top4Mins');
-  if (top4El) {
-    if (Array.isArray(m.top4) && m.top4.length > 0) {
-      top4El.innerHTML = m.top4.map((t, i) => `<strong>#${i + 1}:</strong> ${t.avg} W`).join(' &nbsp;|&nbsp; ');
-    } else {
-      top4El.innerText = 'Sem intervalos suficientes.';
-    }
+  if (typeof window.openActivityInTelemetry === 'function') {
+    window.openActivityInTelemetry(idx);
   }
 };
 
 window.showSummary = function() {
-  document.getElementById('detailArea').style.display = 'none';
-  document.getElementById('summaryArea').style.display = 'block';
+  const detailArea = document.getElementById('detailArea');
+  const summaryArea = document.getElementById('summaryArea');
+  if (detailArea) detailArea.style.display = 'none';
+  if (summaryArea) summaryArea.style.display = 'block';
 };

@@ -424,6 +424,9 @@ async function saveToDB(activities, syncCloud = true) {
       if (Array.isArray(act.telemetry15s) && act.telemetry15s.length > 0) {
         telStore.put({ id: `${currentUserId}_${uKey}`, stream: act.telemetry15s });
         act.hasSavedTelemetry = true;
+        if (!Array.isArray(act.miniRoute) && typeof window.buildMiniRouteFromTelemetry === 'function') {
+          act.miniRoute = window.buildMiniRouteFromTelemetry(act.telemetry15s, 36);
+        }
       }
       const { telemetry15s, ...lightCopy } = act;
       return lightCopy;
@@ -462,6 +465,13 @@ window.loadTelemetryForActivityOnDemand = async function(act) {
   if (!act || (Array.isArray(act.telemetry15s) && act.telemetry15s.length > 0)) return act?.telemetry15s || [];
   const uKey = typeof window.getActivityUniqueKey === 'function' ? window.getActivityUniqueKey(act) : String(act.garminId || act.file);
 
+  const ensureMiniRoutePersisted = (stream) => {
+    if (!Array.isArray(act.miniRoute) && Array.isArray(stream) && stream.length > 1 && typeof window.buildMiniRouteFromTelemetry === 'function') {
+      act.miniRoute = window.buildMiniRouteFromTelemetry(stream, 36);
+      saveToDB(dbActivities, false).catch(() => {});
+    }
+  };
+
   // 1. Checa o IndexedDB local primeiro (zero Egress)
   let localStream = null;
   try {
@@ -481,6 +491,7 @@ window.loadTelemetryForActivityOnDemand = async function(act) {
 
       if (!needsGpsRefresh) {
         act.telemetry15s = localStream;
+        ensureMiniRoutePersisted(localStream);
         return act.telemetry15s;
       }
     }
@@ -497,12 +508,14 @@ window.loadTelemetryForActivityOnDemand = async function(act) {
         const tx = db.transaction(TELEMETRY_STORE, "readwrite");
         tx.objectStore(TELEMETRY_STORE).put({ id: `${currentUserId}_${uKey}`, stream: cloudStream });
       } catch (e) {}
+      ensureMiniRoutePersisted(cloudStream);
       return act.telemetry15s;
     }
   }
 
   if (localStream && localStream.length > 0) {
     act.telemetry15s = localStream;
+    ensureMiniRoutePersisted(localStream);
     return act.telemetry15s;
   }
 
@@ -710,7 +723,7 @@ async function syncWithGarminCloud() {
 }
 
 async function buildDualMetricsFromRecords(records, dateObj) {
-  if (!records || records.length === 0) return { realMetrics: null, estMetrics: null, telemetry15s: [] };
+  if (!records || records.length === 0) return { realMetrics: null, estMetrics: null, telemetry15s: [], miniRoute: [] };
 
   const hasRealPower = records.some(r => r.power > 15);
   const realMetrics = hasRealPower ? calculateMetrics(records) : null;
@@ -731,9 +744,11 @@ async function buildDualMetricsFromRecords(records, dateObj) {
 
   let estMetrics = null;
   let telemetry15s = [];
+  let miniRoute = [];
   if (typeof window.simulatePowerAndTelemetry === 'function') {
     const simResult = window.simulatePowerAndTelemetry(records, weatherHourly, dateObj);
     telemetry15s = simResult.telemetry15s || [];
+    miniRoute = simResult.miniRoute || [];
     estMetrics = calculateMetrics(simResult.simRecords);
     if (estMetrics) {
       estMetrics.isEstimated = true;
@@ -748,7 +763,7 @@ async function buildDualMetricsFromRecords(records, dateObj) {
     }
   }
 
-  return { realMetrics, estMetrics, telemetry15s };
+  return { realMetrics, estMetrics, telemetry15s, miniRoute };
 }
 
 async function parseGarminJsonToActivity(data, fallbackId) {
@@ -845,7 +860,7 @@ async function parseGarminJsonToActivity(data, fallbackId) {
     }
   }
 
-  const { realMetrics, estMetrics, telemetry15s } = await buildDualMetricsFromRecords(records, dateObj);
+  const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
   let activeMetrics = realMetrics || estMetrics;
 
   if (!activeMetrics && summary) {
@@ -896,6 +911,7 @@ async function parseGarminJsonToActivity(data, fallbackId) {
     realMetrics: finalRealMetrics,
     estMetrics,
     telemetry15s,
+    miniRoute,
     hasSavedTelemetry: telemetry15s.length > 0,
     telemetryVersion: CURRENT_TELEMETRY_VERSION,
     dateObj,
@@ -1003,10 +1019,10 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
             if (task.file.toLowerCase().endsWith('.gz')) decompressed = pako.inflate(rawData);
             const records = parseFitNative(decompressed);
             const dateObj = parseStravaDate(task.date);
-            const { realMetrics, estMetrics, telemetry15s } = await buildDualMetricsFromRecords(records, dateObj);
+            const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
             const activeMetrics = realMetrics || estMetrics;
             if (activeMetrics) {
-              const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, hasSavedTelemetry: telemetry15s.length > 0, telemetryVersion: CURRENT_TELEMETRY_VERSION, dateObj, source: 'strava' };
+              const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, miniRoute, hasSavedTelemetry: telemetry15s.length > 0, telemetryVersion: CURRENT_TELEMETRY_VERSION, dateObj, source: 'strava' };
               existingByKey.set(getKey(actObj), actObj);
               importedZipActs.push(actObj);
             }

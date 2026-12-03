@@ -1,4 +1,4 @@
-// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet)
+// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet OSM Escuro)
 
 const TEL_LAYERS_STORAGE_KEY = 'upyou_telemetry_layers_v2';
 
@@ -501,8 +501,20 @@ function getSanitizedStream(act) {
   });
 }
 
-// Módulo de Mapa Leaflet integrado à Aba Telemetria
+// Módulo de Mapa Leaflet (OpenStreetMap + Modo Escuro CSS) integrado à Aba Telemetria
 function ensureLeafletLoaded() {
+  if (!document.getElementById('telLeafletDarkStyle')) {
+    const style = document.createElement('style');
+    style.id = 'telLeafletDarkStyle';
+    style.textContent = `
+      #telLeafletMap { background: #0a0e17; }
+      #telLeafletMap .leaflet-tile-pane {
+        filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
   return new Promise((resolve) => {
     if (window.L) return resolve(true);
 
@@ -595,8 +607,8 @@ window.updateTelemetryMap = async function() {
   if (!telMapInstance || !box.contains(telMapInstance.getContainer())) {
     box.innerHTML = '<div id="telLeafletMap" style="width:100%; height:100%;"></div>';
     telMapInstance = L.map('telLeafletMap', { zoomControl: true, attributionControl: false });
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(telMapInstance);
-    telMapRouteLayer = L.polyline([], { color: '#38bdf8', weight: 3, opacity: 0.85 }).addTo(telMapInstance);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(telMapInstance);
+    telMapRouteLayer = L.polyline([], { color: '#38bdf8', weight: 3, opacity: 0.9 }).addTo(telMapInstance);
     telMapSelectionLayer = L.polyline([], { color: '#34d399', weight: 5, opacity: 1 }).addTo(telMapInstance);
     telMapMarkersLayer = L.layerGroup().addTo(telMapInstance);
   }

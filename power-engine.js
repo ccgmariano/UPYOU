@@ -1,4 +1,4 @@
-// Motor Físico, Biométrico, Integração Meteorológica ERA5, Telemetria 15s (com Cadência RPM e GPS) e Auto-Calibrador
+// Motor Físico, Biométrico, Integração Meteorológica ERA5, Telemetria 5s (com Cadência RPM, GPS e Mini-Rota) e Auto-Calibrador
 
 window.userPowerConfig = {
   bikeType: 'road',
@@ -40,6 +40,30 @@ function getPowerStorageKey() {
   const uid = (typeof currentUserId !== 'undefined' && currentUserId) ? currentUserId : 'default';
   return `upyou_pwr_cfg_${uid}`;
 }
+
+window.buildMiniRouteFromTelemetry = function(telemetry15s, maxPoints = 36) {
+  if (!Array.isArray(telemetry15s) || telemetry15s.length < 2) return [];
+  if (telemetry15s[0]?.indoor) return [];
+
+  const valid = [];
+  for (let i = 0; i < telemetry15s.length; i++) {
+    const p = telemetry15s[i];
+    const lat = p.lat ?? p.latitude;
+    const lng = p.lng ?? p.lon ?? p.longitude;
+    if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng) && (Math.abs(lat) > 0.01 || Math.abs(lng) > 0.01)) {
+      valid.push([parseFloat(lat.toFixed(4)), parseFloat(lng.toFixed(4))]);
+    }
+  }
+  if (valid.length < 2) return [];
+  if (valid.length <= maxPoints) return valid;
+
+  const sampled = [];
+  const step = (valid.length - 1) / (maxPoints - 1);
+  for (let i = 0; i < maxPoints; i++) {
+    sampled.push(valid[Math.round(i * step)]);
+  }
+  return sampled;
+};
 
 window.computeDefaultAeroParams = function(totalWeightKg, heightCm, bikeType) {
   const isMtb = bikeType === 'mtb';
@@ -358,9 +382,9 @@ window.calculateBearingDeg = function(lat1, lon1, lat2, lon2) {
   return (brng + 360) % 360;
 };
 
-// --- MOTOR FÍSICO + TELEMETRIA 15s (INCLUINDO CADÊNCIA RPM E GPS) ---
+// --- MOTOR FÍSICO + TELEMETRIA 5s (INCLUINDO CADÊNCIA RPM, GPS E MINI-ROTA) ---
 window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDateObj) {
-  if (!records || records.length === 0) return { simRecords: [], telemetry15s: [], isIndoor: false };
+  if (!records || records.length === 0) return { simRecords: [], telemetry15s: [], miniRoute: [], isIndoor: false };
   const cfg = window.userPowerConfig;
   const mass = cfg.totalWeightKg || 82.0;
   const cda = cfg.cda || 0.328;
@@ -597,7 +621,9 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
     }
   }
 
-  return { simRecords, telemetry15s, isIndoor };
+  const miniRoute = isIndoor ? [] : window.buildMiniRouteFromTelemetry(telemetry15s, 36);
+
+  return { simRecords, telemetry15s, miniRoute, isIndoor };
 };
 
 window.simulatePowerOnRecords = function(records, weatherHourly, fallbackDateObj) {

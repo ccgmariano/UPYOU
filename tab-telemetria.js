@@ -645,7 +645,7 @@ window.updateTelemetryMap = async function() {
     telMapInstance = L.map('telLeafletMap', { zoomControl: true, attributionControl: false });
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(telMapInstance);
     telMapRouteLayer = L.polyline([], { color: '#38bdf8', weight: 3, opacity: 0.9 }).addTo(telMapInstance);
-    telMapSelectionLayer = L.polyline([], { color: '#34d399', weight: 5, opacity: 1 }).addTo(telMapInstance);
+    telMapSelectionLayer = L.polyline([], { color: '#34d399', weight: 9, opacity: 1 }).addTo(telMapInstance);
     telMapMarkersLayer = L.layerGroup().addTo(telMapInstance);
   }
 

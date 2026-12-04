@@ -44,7 +44,7 @@ function deserializeActivityFromCloud(row) {
   };
 }
 
-function buildRouteLineStringZM(stream, maxPoints = 150) {
+function buildRouteLineStringZM(stream, maxPoints = 450) {
   if (!Array.isArray(stream) || stream.length < 2) return null;
   if (stream[0]?.indoor) return null;
 
@@ -102,7 +102,7 @@ window.upsertRouteIndexToSupabase = async function(act, stream, actKeyOverride =
   if (!currentUserId || !act || !Array.isArray(stream) || stream.length < 2) return false;
   if (act.estMetrics?.isIndoorTrainer || stream[0]?.indoor) return false;
 
-  const geomEwkt = buildRouteLineStringZM(stream, 150);
+  const geomEwkt = buildRouteLineStringZM(stream, 450);
   if (!geomEwkt) return false;
 
   const actKey = actKeyOverride || (typeof window.getActivityUniqueKey === "function"

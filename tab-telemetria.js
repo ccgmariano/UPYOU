@@ -855,6 +855,7 @@ window.refreshInstantRanking = async function() {
 
   renderShell(`<div style="color:#94a3b8; font-size:0.76rem; padding:8px 0;">Buscando passagens neste trecho...</div>`);
 
+  const myUid = typeof currentUserId !== 'undefined' && currentUserId ? String(currentUserId) : '';
   const ageBounds = parseAgeRange(telRankingFilters.ageRange);
   const rows = await window.fetchInstantRankingFromSupabase({
     startLat: startPt.lat,
@@ -870,7 +871,7 @@ window.refreshInstantRanking = async function() {
     ageMin: ageBounds.min,
     ageMax: ageBounds.max,
     sortBy: telRankingFilters.sortBy,
-    limit: 5000
+    userId: myUid
   });
 
   if (reqId !== telRankingReqSeq) return;
@@ -880,27 +881,12 @@ window.refreshInstantRanking = async function() {
     return;
   }
 
-  const myUid = typeof currentUserId !== 'undefined' && currentUserId ? String(currentUserId) : '';
-  const top10 = rows.slice(0, 10);
-
-  let myBestEntry = null;
-  if (myUid) {
-    for (let i = 0; i < rows.length; i++) {
-      if (String(rows[i].user_id) === myUid) {
-        myBestEntry = { row: rows[i], pos: i + 1 };
-        break;
-      }
-    }
-  }
-
-  let rowsHtml = top10.map((r, idx) => {
+  const rowsHtml = rows.map((r, idx) => {
+    const pos = Number(r.rank_pos) || (idx + 1);
     const isMe = Boolean(myUid && String(r.user_id) === myUid);
-    return renderRankingRowHtml(r, idx + 1, isMe, false);
+    const isExtraRow = pos > 10;
+    return renderRankingRowHtml(r, pos, isMe, isExtraRow);
   }).join('');
-
-  if (myBestEntry && myBestEntry.pos > 10) {
-    rowsHtml += renderRankingRowHtml(myBestEntry.row, myBestEntry.pos, true, true);
-  }
 
   renderShell(`
     <div style="overflow-x:auto;">

@@ -104,7 +104,7 @@ window.clearTelemetrySelection = function() {
   renderTelemetriaChart();
 };
 
-// Abre uma atividade específica diretamente na aba Telemetria (chamado pelo Histórico)
+// Abre uma atividade específica diretamente na aba Telemetria (chamado pelo Histórico ou Ranking)
 window.openActivityInTelemetry = function(idxOrKey) {
   if (typeof dbActivities === 'undefined' || dbActivities.length === 0) return;
 
@@ -121,7 +121,7 @@ window.openActivityInTelemetry = function(idxOrKey) {
     });
   }
 
-  if (targetIdx === -1) targetIdx = dbActivities.length - 1;
+  if (targetIdx === -1) return;
 
   currentTelRideIndex = targetIdx;
   clearTelSelection();
@@ -138,6 +138,11 @@ window.openActivityInTelemetry = function(idxOrKey) {
   }
 
   window.scrollTo({ top: 0, behavior: 'smooth' });
+};
+
+window.onRankingRowClick = function(activityKey, rowUserId) {
+  if (!activityKey || typeof currentUserId === 'undefined' || String(rowUserId) !== String(currentUserId)) return;
+  window.openActivityInTelemetry(activityKey);
 };
 
 window.toggleTelTouchSelectMode = function() {
@@ -619,7 +624,7 @@ function extractLatLngPoints(stream) {
     const p = stream[i];
     const lat = p.lat ?? p.latitude;
     const lng = p.lng ?? p.lon ?? p.longitude;
-    if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng) && (Math.abs(lat) > 0.01 || Math.abs(lng) > 0.01)) {
+    if (typeof lat === "number" && typeof lng === "number" && !isNaN(lat) && !isNaN(lng) && (Math.abs(lat) > 0.01 || Math.abs(lng) > 0.01)) {
       pts.push({ idx: i, lat, lng });
     }
   }
@@ -747,6 +752,36 @@ window.runLocalHistoryRouteIndexing = async function() {
   window.refreshInstantRanking();
 };
 
+function renderRankingRowHtml(r, displayPos, isMe, isUserExtraRow = false) {
+  const safeKey = String(r.activity_key || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const safeUid = String(r.user_id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const dStr = r.activity_date
+    ? new Date(r.activity_date).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: '2-digit' })
+    : '--';
+  const pwrTxt = r.avg_power_w > 0 ? `${r.avg_power_w} W${r.has_real_power ? '' : ' ~'}` : '--';
+
+  const rowBg = isUserExtraRow
+    ? 'background:rgba(56,189,248,0.08); border-top:1px dashed rgba(56,189,248,0.35);'
+    : (isMe ? 'background:rgba(16,185,129,0.1);' : '');
+  const clickAttr = isMe
+    ? `onclick="onRankingRowClick('${safeKey}', '${safeUid}')" style="${rowBg} border-bottom:1px solid rgba(255,255,255,0.05); cursor:pointer;" title="Clique para abrir na Telemetria"`
+    : `style="${rowBg} border-bottom:1px solid rgba(255,255,255,0.05);"`;
+
+  const posColor = isUserExtraRow ? '#38bdf8' : '#94a3b8';
+  const nameColor = isMe ? '#34d399' : '#f1f5f9';
+
+  return `
+    <tr ${clickAttr}>
+      <td class="mono" style="padding:6px 8px; color:${posColor}; font-weight:${isUserExtraRow ? '700' : '500'};">#${displayPos}</td>
+      <td style="padding:6px 8px; font-weight:${isMe ? '700' : '500'}; color:${nameColor};">${r.user_name || 'Ciclista'}${isMe ? ' (Você)' : ''}</td>
+      <td class="mono" style="padding:6px 8px; color:#94a3b8; font-size:0.72rem;">${dStr}</td>
+      <td class="mono" style="padding:6px 8px; font-weight:700; color:#34d399;">${formatDurationShort(r.elapsed_sec)}</td>
+      <td class="mono" style="padding:6px 8px; color:#38bdf8;">${r.avg_speed_kmh ? `${Number(r.avg_speed_kmh).toFixed(1)} km/h` : '--'}</td>
+      <td class="mono" style="padding:6px 8px; font-weight:700; color:#eab308;">${pwrTxt}</td>
+    </tr>
+  `;
+}
+
 window.refreshInstantRanking = async function() {
   const box = ensureInstantRankingContainer();
   if (!box || !telRenderMeta) return;
@@ -835,7 +870,7 @@ window.refreshInstantRanking = async function() {
     ageMin: ageBounds.min,
     ageMax: ageBounds.max,
     sortBy: telRankingFilters.sortBy,
-    limit: 50
+    limit: 5000
   });
 
   if (reqId !== telRankingReqSeq) return;
@@ -845,22 +880,27 @@ window.refreshInstantRanking = async function() {
     return;
   }
 
-  const trs = rows.map((r, idx) => {
-    const isMe = typeof currentUserId !== 'undefined' && String(r.user_id) === String(currentUserId);
-    const dStr = r.activity_date ? new Date(r.activity_date).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: '2-digit' }) : '--';
-    const rowBg = isMe ? 'background:rgba(16,185,129,0.1);' : '';
-    const pwrTxt = r.avg_power_w > 0 ? `${r.avg_power_w} W${r.has_real_power ? '' : ' ~'}` : '--';
-    return `
-      <tr style="${rowBg} border-bottom:1px solid rgba(255,255,255,0.05);">
-        <td class="mono" style="padding:6px 8px; color:#94a3b8;">#${idx + 1}</td>
-        <td style="padding:6px 8px; font-weight:${isMe ? '700' : '500'}; color:${isMe ? '#34d399' : '#f1f5f9'};">${r.user_name || 'Ciclista'}${isMe ? ' (Você)' : ''}</td>
-        <td class="mono" style="padding:6px 8px; color:#94a3b8; font-size:0.72rem;">${dStr}</td>
-        <td class="mono" style="padding:6px 8px; font-weight:700; color:#34d399;">${formatDurationShort(r.elapsed_sec)}</td>
-        <td class="mono" style="padding:6px 8px; color:#38bdf8;">${r.avg_speed_kmh ? `${Number(r.avg_speed_kmh).toFixed(1)} km/h` : '--'}</td>
-        <td class="mono" style="padding:6px 8px; font-weight:700; color:#eab308;">${pwrTxt}</td>
-      </tr>
-    `;
+  const myUid = typeof currentUserId !== 'undefined' && currentUserId ? String(currentUserId) : '';
+  const top10 = rows.slice(0, 10);
+
+  let myBestEntry = null;
+  if (myUid) {
+    for (let i = 0; i < rows.length; i++) {
+      if (String(rows[i].user_id) === myUid) {
+        myBestEntry = { row: rows[i], pos: i + 1 };
+        break;
+      }
+    }
+  }
+
+  let rowsHtml = top10.map((r, idx) => {
+    const isMe = Boolean(myUid && String(r.user_id) === myUid);
+    return renderRankingRowHtml(r, idx + 1, isMe, false);
   }).join('');
+
+  if (myBestEntry && myBestEntry.pos > 10) {
+    rowsHtml += renderRankingRowHtml(myBestEntry.row, myBestEntry.pos, true, true);
+  }
 
   renderShell(`
     <div style="overflow-x:auto;">
@@ -875,7 +915,7 @@ window.refreshInstantRanking = async function() {
             <th style="padding:5px 8px;">POTÊNCIA</th>
           </tr>
         </thead>
-        <tbody>${trs}</tbody>
+        <tbody>${rowsHtml}</tbody>
       </table>
     </div>
   `);

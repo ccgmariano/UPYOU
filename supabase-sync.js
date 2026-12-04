@@ -143,10 +143,10 @@ window.fetchInstantRankingFromSupabase = async function(params = {}) {
   const {
     startLat, startLng, endLat, endLng,
     midLat = null, midLng = null,
-    segDistKm = 0, toleranceM = 35,
+    segDistKm = 0, toleranceM = 70,
     sinceDate = null, sex = null,
     ageMin = null, ageMax = null,
-    sortBy = "time", limit = 5000
+    sortBy = "time", userId = null
   } = params;
 
   if (typeof startLat !== "number" || typeof endLat !== "number") return [];
@@ -170,7 +170,7 @@ window.fetchInstantRankingFromSupabase = async function(params = {}) {
         p_age_min: ageMin || null,
         p_age_max: ageMax || null,
         p_sort_by: sortBy === "power" ? "power" : "time",
-        p_limit: limit
+        p_user_id: userId || (typeof currentUserId !== "undefined" && currentUserId ? String(currentUserId) : null)
       })
     });
     if (!res.ok) {

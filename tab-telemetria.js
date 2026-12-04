@@ -864,7 +864,7 @@ window.refreshInstantRanking = async function() {
     midLat: midPt.lat,
     midLng: midPt.lng,
     segDistKm,
-    toleranceM: 40,
+    toleranceM: 70,
     sinceDate: getPeriodSinceIso(telRankingFilters.period),
     sex: telRankingFilters.sex || null,
     ageMin: ageBounds.min,

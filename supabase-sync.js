@@ -1,8 +1,10 @@
-// Módulo de sincronização em nuvem do UpYou via Supabase (PostgreSQL + Storage)
+// Módulo de sincronização em nuvem do UpYou via Supabase (PostgreSQL + Storage + PostGIS Ranking Instantâneo)
 const SUPABASE_URL = "https://aigyyfjaclbsofqfbzhy.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_K0x2DfxGmWNObCkGODdtDw_MNLd2GKI";
 const SUPABASE_ACTIVITIES_TABLE = "upyou_activities";
 const SUPABASE_TELEMETRY_BUCKET = "telemetry-streams";
+const SUPABASE_PROFILES_TABLE = "upyou_profiles";
+const SUPABASE_ROUTE_INDEX_TABLE = "upyou_route_index";
 
 function getSupabaseHeaders(extra = {}) {
   return {
@@ -41,6 +43,186 @@ function deserializeActivityFromCloud(row) {
     dateObj: isNaN(parsedDate.getTime()) ? new Date() : parsedDate
   };
 }
+
+function buildRouteLineStringZM(stream, maxPoints = 150) {
+  if (!Array.isArray(stream) || stream.length < 2) return null;
+  if (stream[0]?.indoor) return null;
+
+  const valid = [];
+  let prevLat = null, prevLng = null;
+
+  for (let i = 0; i < stream.length; i++) {
+    const p = stream[i];
+    const lat = p.lat ?? p.latitude;
+    const lng = p.lng ?? p.lon ?? p.longitude;
+    if (typeof lat !== "number" || typeof lng !== "number" || isNaN(lat) || isNaN(lng)) continue;
+    if (Math.abs(lat) <= 0.01 && Math.abs(lng) <= 0.01) continue;
+
+    const rLat = parseFloat(lat.toFixed(5));
+    const rLng = parseFloat(lng.toFixed(5));
+    if (rLat === prevLat && rLng === prevLng) continue;
+
+    const pwr = Math.max(0, Math.round(p.pReal > 0 ? p.pReal : (p.pEst || 0)));
+    const sec = (typeof p.sec === "number" && !isNaN(p.sec)) ? p.sec : i * 5;
+
+    valid.push({ lng: rLng, lat: rLat, pwr, sec });
+    prevLat = rLat;
+    prevLng = rLng;
+  }
+
+  if (valid.length < 2) return null;
+
+  let sampled = valid;
+  if (valid.length > maxPoints) {
+    sampled = [];
+    const step = (valid.length - 1) / (maxPoints - 1);
+    for (let i = 0; i < maxPoints; i++) {
+      sampled.push(valid[Math.round(i * step)]);
+    }
+  }
+
+  const coords = sampled.map(pt => `${pt.lng} ${pt.lat} ${pt.pwr} ${pt.sec}`).join(",");
+  return `SRID=4326;LINESTRINGZM(${coords})`;
+}
+
+function getCurrentUserDemographics() {
+  const ageEl = document.getElementById("userAgeInput");
+  const rawAge = ageEl ? ageEl.value : localStorage.getItem("upyou_user_age_v1");
+  const parsedAge = parseInt(rawAge, 10);
+  const age = (parsedAge >= 10 && parsedAge <= 100) ? parsedAge : null;
+
+  const sexEl = document.getElementById("userSexSelect");
+  const rawSex = sexEl ? sexEl.value : localStorage.getItem("upyou_user_sex_v1");
+  const sex = (rawSex === "M" || rawSex === "F") ? rawSex : null;
+
+  return { age, sex };
+}
+
+window.upsertRouteIndexToSupabase = async function(act, stream, actKeyOverride = null) {
+  if (!currentUserId || !act || !Array.isArray(stream) || stream.length < 2) return false;
+  if (act.estMetrics?.isIndoorTrainer || stream[0]?.indoor) return false;
+
+  const geomEwkt = buildRouteLineStringZM(stream, 150);
+  if (!geomEwkt) return false;
+
+  const actKey = actKeyOverride || (typeof window.getActivityUniqueKey === "function"
+    ? window.getActivityUniqueKey(act)
+    : String(act.garminId || act.file || `${act.date}_${act.name}`));
+
+  const dObj = act.dateObj instanceof Date ? act.dateObj : new Date(act.dateObj || Date.now());
+  const { age, sex } = getCurrentUserDemographics();
+
+  const row = {
+    activity_key: String(actKey),
+    user_id: String(currentUserId),
+    user_name: (typeof currentUserName === "string" && currentUserName) ? currentUserName : "Ciclista",
+    user_sex: sex,
+    user_age: age,
+    activity_name: act.name || "Pedalada",
+    activity_date: isNaN(dObj.getTime()) ? new Date().toISOString() : dObj.toISOString(),
+    has_real_power: Boolean(act.realMetrics && act.realMetrics.avgPwr > 15),
+    geom: geomEwkt,
+    updated_at: new Date().toISOString()
+  };
+
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_ROUTE_INDEX_TABLE}?on_conflict=activity_key`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: getSupabaseHeaders({ Prefer: "resolution=merge-duplicates,return=minimal" }),
+      body: JSON.stringify([row])
+    });
+    return res.ok;
+  } catch (e) {
+    console.warn("Falha ao indexar rota no PostGIS:", e);
+    return false;
+  }
+};
+
+window.fetchInstantRankingFromSupabase = async function(params = {}) {
+  const {
+    startLat, startLng, endLat, endLng,
+    midLat = null, midLng = null,
+    segDistKm = 0, toleranceM = 35,
+    sinceDate = null, sex = null,
+    ageMin = null, ageMax = null,
+    sortBy = "time", limit = 50
+  } = params;
+
+  if (typeof startLat !== "number" || typeof endLat !== "number") return [];
+
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/rpc/match_instant_ranking`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: getSupabaseHeaders(),
+      body: JSON.stringify({
+        p_start_lat: startLat,
+        p_start_lng: startLng,
+        p_end_lat: endLat,
+        p_end_lng: endLng,
+        p_mid_lat: midLat,
+        p_mid_lng: midLng,
+        p_seg_dist_km: segDistKm,
+        p_tolerance_m: toleranceM,
+        p_since_date: sinceDate,
+        p_sex: sex || null,
+        p_age_min: ageMin || null,
+        p_age_max: ageMax || null,
+        p_sort_by: sortBy === "power" ? "power" : "time",
+        p_limit: limit
+      })
+    });
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => "");
+      console.warn("Erro ao consultar Ranking Instantâneo:", res.status, errTxt);
+      return [];
+    }
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows : [];
+  } catch (e) {
+    console.warn("Falha na consulta do Ranking Instantâneo:", e);
+    return [];
+  }
+};
+
+window.indexLocalRoutesToSupabase = async function(onProgress = null) {
+  if (!currentUserId || typeof initDB !== "function" || typeof dbActivities === "undefined") return 0;
+
+  const db = await initDB();
+  const tx = db.transaction(TELEMETRY_STORE, "readonly");
+  const store = tx.objectStore(TELEMETRY_STORE);
+
+  const allRecords = await new Promise((resolve) => {
+    const req = store.getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => resolve([]);
+  });
+
+  const prefix = `${currentUserId}_`;
+  const byKey = new Map();
+  dbActivities.forEach(a => {
+    const k = typeof window.getActivityUniqueKey === "function"
+      ? window.getActivityUniqueKey(a)
+      : String(a.garminId || a.file || `${a.date}_${a.name}`);
+    byKey.set(k, a);
+  });
+
+  const candidates = allRecords.filter(r => r.id && r.id.startsWith(prefix) && Array.isArray(r.stream) && r.stream.length > 1);
+  let indexed = 0;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i];
+    const actKey = item.id.slice(prefix.length);
+    const act = byKey.get(actKey);
+    if (act) {
+      const ok = await window.upsertRouteIndexToSupabase(act, item.stream, actKey);
+      if (ok) indexed++;
+    }
+    if (typeof onProgress === "function") onProgress(i + 1, candidates.length, indexed);
+  }
+  return indexed;
+};
 
 window.uploadTelemetryStreamToSupabase = async function(activityKey, stream) {
   if (!currentUserId || !activityKey || !Array.isArray(stream) || stream.length === 0) return false;
@@ -158,6 +340,7 @@ window.upsertActivitiesToSupabase = async function(activities, onProgress = null
 
       if (stream) {
         window.uploadTelemetryStreamToSupabase(actKey, stream).catch(() => {});
+        window.upsertRouteIndexToSupabase(act, stream, actKey).catch(() => {});
       }
 
       const dObj = act.dateObj instanceof Date ? act.dateObj : new Date(act.dateObj || Date.now());
@@ -202,12 +385,16 @@ window.upsertActivitiesToSupabase = async function(activities, onProgress = null
   }
 };
 
-
-
 window.deleteActivityFromSupabase = async function(activityKey) {
   if (!currentUserId || !activityKey) return;
   const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_ACTIVITIES_TABLE}?google_id=eq.${encodeURIComponent(String(currentUserId))}&activity_key=eq.${encodeURIComponent(String(activityKey))}`;
   await fetch(url, {
+    method: "DELETE",
+    headers: getSupabaseHeaders({ Prefer: "return=minimal" })
+  }).catch(() => {});
+
+  const routeUrl = `${SUPABASE_URL}/rest/v1/${SUPABASE_ROUTE_INDEX_TABLE}?user_id=eq.${encodeURIComponent(String(currentUserId))}&activity_key=eq.${encodeURIComponent(String(activityKey))}`;
+  await fetch(routeUrl, {
     method: "DELETE",
     headers: getSupabaseHeaders({ Prefer: "return=minimal" })
   }).catch(() => {});
@@ -247,8 +434,6 @@ window.syncLocalTelemetryToSupabase = async function(onProgress = null) {
   }
   return uploaded;
 };
-
-const SUPABASE_PROFILES_TABLE = "upyou_profiles";
 
 window.fetchUserProfileFromSupabase = async function() {
   if (!currentUserId) return null;

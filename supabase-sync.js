@@ -146,7 +146,7 @@ window.fetchInstantRankingFromSupabase = async function(params = {}) {
     segDistKm = 0, toleranceM = 35,
     sinceDate = null, sex = null,
     ageMin = null, ageMax = null,
-    sortBy = "time", limit = 50
+    sortBy = "time", limit = 5000
   } = params;
 
   if (typeof startLat !== "number" || typeof endLat !== "number") return [];
@@ -250,7 +250,6 @@ window.downloadTelemetryStreamFromSupabase = async function(activityKey) {
   if (!currentUserId || !activityKey) return null;
   try {
     const path = getTelemetryStoragePath(currentUserId, activityKey);
-    // Sem ?t=Date.now() para aproveitar o Cached Egress gratuito do Supabase
     const url = `${SUPABASE_URL}/storage/v1/object/${SUPABASE_TELEMETRY_BUCKET}/${path}`;
     const res = await fetch(url, {
       method: "GET",

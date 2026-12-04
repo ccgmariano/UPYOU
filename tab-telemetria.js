@@ -1,4 +1,4 @@
-// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet OSM Escuro + Painel Lateral Unificado)
+// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet OSM Escuro + Painel Lateral Unificado + Ranking Instantâneo PostGIS)
 
 const TEL_LAYERS_STORAGE_KEY = 'upyou_telemetry_layers_v2';
 
@@ -25,6 +25,15 @@ let telMapRouteLayer = null;
 let telMapSelectionLayer = null;
 let telMapMarkersLayer = null;
 let telMapLastStateKey = '';
+
+// Estado do Ranking Instantâneo
+let telRankingFilters = {
+  sortBy: 'time',
+  period: 'all',
+  sex: '',
+  ageRange: ''
+};
+let telRankingReqSeq = 0;
 
 const LAYER_META = [
   { key: 'alt', label: 'Altimetria (m)', color: '#94a3b8' },
@@ -87,6 +96,7 @@ function formatAxisTime(totalSecs) {
 function clearTelSelection() {
   telSelection = { startIdx: null, endIdx: null };
   telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, origStart: null, origEnd: null, pointerId: null };
+  hideInstantRankingBox();
 }
 
 window.clearTelemetrySelection = function() {
@@ -488,6 +498,12 @@ function attachTelemetryCanvasInteractions(canvas) {
     }
     canvas.style.cursor = 'default';
     drawTelemetryFrame();
+
+    if (telSelection.startIdx !== null && telSelection.endIdx !== null && telSelection.endIdx > telSelection.startIdx) {
+      window.refreshInstantRanking();
+    } else {
+      hideInstantRankingBox();
+    }
   };
 
   canvas.addEventListener('pointerup', finishDrag);
@@ -537,7 +553,7 @@ function getSanitizedStream(act) {
   });
 }
 
-// Módulo de Mapa Leaflet (OpenStreetMap + Modo Escuro CSS) integrado à Aba Telemetria
+// --- MÓDULO DE MAPA LEAFLET (OSM ESCURO) ---
 function ensureLeafletLoaded() {
   if (!document.getElementById('telLeafletDarkStyle')) {
     const style = document.createElement('style');
@@ -661,16 +677,208 @@ window.updateTelemetryMap = async function() {
     const selCoords = gpsPts
       .filter(p => p.idx >= telSelection.startIdx && p.idx <= telSelection.endIdx)
       .map(p => [p.lat, p.lng]);
+    telMapRouteLayer.setStyle({ opacity: 0.35 });
     telMapSelectionLayer.setLatLngs(selCoords);
+    telMapSelectionLayer.bringToFront();
     if (selCoords.length > 1) {
       telMapInstance.fitBounds(L.latLngBounds(selCoords), { padding: [20, 20] });
     }
   } else {
+    telMapRouteLayer.setStyle({ opacity: 0.9 });
     telMapSelectionLayer.setLatLngs([]);
     telMapInstance.fitBounds(L.latLngBounds(latLngs), { padding: [18, 18] });
   }
 
   setTimeout(() => telMapInstance && telMapInstance.invalidateSize(), 60);
+};
+
+// --- MÓDULO DE RANKING INSTANTÂNEO (POSTGIS) ---
+function ensureInstantRankingContainer() {
+  const mapBox = ensureTelemetryMapContainer();
+  if (!mapBox) return null;
+
+  let box = document.getElementById('telInstantRankingBox');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'telInstantRankingBox';
+    box.style.cssText = 'display:none; margin-top:12px; background:#0a0e17; border:1px solid rgba(16,185,129,0.35); border-radius:8px; padding:12px;';
+    mapBox.parentNode.insertBefore(box, mapBox.nextSibling);
+  }
+  return box;
+}
+
+function hideInstantRankingBox() {
+  const box = document.getElementById('telInstantRankingBox');
+  if (box) box.style.display = 'none';
+}
+
+function getPeriodSinceIso(period) {
+  const now = new Date();
+  if (period === '1y') { now.setFullYear(now.getFullYear() - 1); return now.toISOString(); }
+  if (period === '6m') { now.setMonth(now.getMonth() - 6); return now.toISOString(); }
+  if (period === '1m') { now.setMonth(now.getMonth() - 1); return now.toISOString(); }
+  return null;
+}
+
+function parseAgeRange(rangeKey) {
+  if (rangeKey === 'u30') return { min: null, max: 29 };
+  if (rangeKey === '30_39') return { min: 30, max: 39 };
+  if (rangeKey === '40_49') return { min: 40, max: 49 };
+  if (rangeKey === '50_59') return { min: 50, max: 59 };
+  if (rangeKey === '60p') return { min: 60, max: null };
+  return { min: null, max: null };
+}
+
+window.onInstantRankingFilterChange = function(field, value) {
+  telRankingFilters[field] = value;
+  window.refreshInstantRanking();
+};
+
+window.runLocalHistoryRouteIndexing = async function() {
+  if (typeof window.indexLocalRoutesToSupabase !== 'function') return;
+  const statusEl = document.getElementById('telIndexStatus');
+  if (statusEl) statusEl.innerText = 'Indexando histórico local...';
+
+  const count = await window.indexLocalRoutesToSupabase((done, total, indexed) => {
+    if (statusEl) statusEl.innerText = `Indexando ${done}/${total} (${indexed} com GPS)...`;
+  });
+
+  if (statusEl) statusEl.innerText = `${count} rota(s) indexada(s)!`;
+  window.refreshInstantRanking();
+};
+
+window.refreshInstantRanking = async function() {
+  const box = ensureInstantRankingContainer();
+  if (!box || !telRenderMeta) return;
+
+  const { stream, isIndoor } = telRenderMeta;
+  const hasSel = Array.isArray(stream) &&
+    telSelection.startIdx !== null &&
+    telSelection.endIdx !== null &&
+    telSelection.endIdx > telSelection.startIdx &&
+    telSelection.endIdx < stream.length;
+
+  if (!hasSel || isIndoor || typeof window.fetchInstantRankingFromSupabase !== 'function') {
+    box.style.display = 'none';
+    return;
+  }
+
+  const slice = stream.slice(telSelection.startIdx, telSelection.endIdx + 1);
+  const gpsPts = extractLatLngPoints(slice);
+  if (gpsPts.length < 2) {
+    box.style.display = 'none';
+    return;
+  }
+
+  const startPt = gpsPts[0];
+  const endPt = gpsPts[gpsPts.length - 1];
+  const midPt = gpsPts[Math.floor(gpsPts.length / 2)];
+  const segDistKm = Math.max(0, (slice[slice.length - 1].km || 0) - (slice[0].km || 0));
+
+  const reqId = ++telRankingReqSeq;
+  box.style.display = 'block';
+
+  const renderShell = (bodyHtml) => {
+    const f = telRankingFilters;
+    const selStyle = 'background:#0f1522; border:1px solid rgba(255,255,255,0.12); color:#e2e8f0; border-radius:6px; padding:4px 8px; font-size:0.72rem; outline:none;';
+    box.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span class="mono" style="color:#34d399; font-weight:700; font-size:0.78rem;">&#127942; RANKING INSTANTÂNEO (${segDistKm.toFixed(2)} km)</span>
+          <span id="telIndexStatus" style="font-size:0.68rem; color:#94a3b8;"></span>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+          <select style="${selStyle}" onchange="onInstantRankingFilterChange('sortBy', this.value)">
+            <option value="time" ${f.sortBy === 'time' ? 'selected' : ''}>Por Tempo</option>
+            <option value="power" ${f.sortBy === 'power' ? 'selected' : ''}>Por Potência (W)</option>
+          </select>
+          <select style="${selStyle}" onchange="onInstantRankingFilterChange('period', this.value)">
+            <option value="all" ${f.period === 'all' ? 'selected' : ''}>Todo histórico</option>
+            <option value="1y" ${f.period === '1y' ? 'selected' : ''}>Último ano</option>
+            <option value="6m" ${f.period === '6m' ? 'selected' : ''}>Últimos 6 meses</option>
+            <option value="1m" ${f.period === '1m' ? 'selected' : ''}>Último mês</option>
+          </select>
+          <select style="${selStyle}" onchange="onInstantRankingFilterChange('sex', this.value)">
+            <option value="" ${f.sex === '' ? 'selected' : ''}>Sexo: Todos</option>
+            <option value="M" ${f.sex === 'M' ? 'selected' : ''}>Masculino</option>
+            <option value="F" ${f.sex === 'F' ? 'selected' : ''}>Feminino</option>
+          </select>
+          <select style="${selStyle}" onchange="onInstantRankingFilterChange('ageRange', this.value)">
+            <option value="" ${f.ageRange === '' ? 'selected' : ''}>Idade: Todas</option>
+            <option value="u30" ${f.ageRange === 'u30' ? 'selected' : ''}>&lt; 30 anos</option>
+            <option value="30_39" ${f.ageRange === '30_39' ? 'selected' : ''}>30–39</option>
+            <option value="40_49" ${f.ageRange === '40_49' ? 'selected' : ''}>40–49</option>
+            <option value="50_59" ${f.ageRange === '50_59' ? 'selected' : ''}>50–59</option>
+            <option value="60p" ${f.ageRange === '60p' ? 'selected' : ''}>60+</option>
+          </select>
+          <button type="button" onclick="runLocalHistoryRouteIndexing()" style="background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.35); color:#38bdf8; border-radius:6px; padding:4px 9px; font-size:0.7rem; font-weight:700; cursor:pointer;" title="Envia as rotas com GPS do seu cache local para o ranking PostGIS">Indexar Histórico</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    `;
+  };
+
+  renderShell(`<div style="color:#94a3b8; font-size:0.76rem; padding:8px 0;">Buscando passagens neste trecho...</div>`);
+
+  const ageBounds = parseAgeRange(telRankingFilters.ageRange);
+  const rows = await window.fetchInstantRankingFromSupabase({
+    startLat: startPt.lat,
+    startLng: startPt.lng,
+    endLat: endPt.lat,
+    endLng: endPt.lng,
+    midLat: midPt.lat,
+    midLng: midPt.lng,
+    segDistKm,
+    toleranceM: 40,
+    sinceDate: getPeriodSinceIso(telRankingFilters.period),
+    sex: telRankingFilters.sex || null,
+    ageMin: ageBounds.min,
+    ageMax: ageBounds.max,
+    sortBy: telRankingFilters.sortBy,
+    limit: 50
+  });
+
+  if (reqId !== telRankingReqSeq) return;
+
+  if (!rows || rows.length === 0) {
+    renderShell(`<div style="color:#64748b; font-size:0.76rem; padding:6px 0;">Nenhuma passagem indexada encontrada neste trecho. Clique em <strong style="color:#38bdf8;">Indexar Histórico</strong> para incluir seus pedais antigos com GPS.</div>`);
+    return;
+  }
+
+  const trs = rows.map((r, idx) => {
+    const isMe = typeof currentUserId !== 'undefined' && String(r.user_id) === String(currentUserId);
+    const dStr = r.activity_date ? new Date(r.activity_date).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: '2-digit' }) : '--';
+    const rowBg = isMe ? 'background:rgba(16,185,129,0.1);' : '';
+    const pwrTxt = r.avg_power_w > 0 ? `${r.avg_power_w} W${r.has_real_power ? '' : ' ~'}` : '--';
+    return `
+      <tr style="${rowBg} border-bottom:1px solid rgba(255,255,255,0.05);">
+        <td class="mono" style="padding:6px 8px; color:#94a3b8;">#${idx + 1}</td>
+        <td style="padding:6px 8px; font-weight:${isMe ? '700' : '500'}; color:${isMe ? '#34d399' : '#f1f5f9'};">${r.user_name || 'Ciclista'}${isMe ? ' (Você)' : ''}</td>
+        <td class="mono" style="padding:6px 8px; color:#94a3b8; font-size:0.72rem;">${dStr}</td>
+        <td class="mono" style="padding:6px 8px; font-weight:700; color:#34d399;">${formatDurationShort(r.elapsed_sec)}</td>
+        <td class="mono" style="padding:6px 8px; color:#38bdf8;">${r.avg_speed_kmh ? `${Number(r.avg_speed_kmh).toFixed(1)} km/h` : '--'}</td>
+        <td class="mono" style="padding:6px 8px; font-weight:700; color:#eab308;">${pwrTxt}</td>
+      </tr>
+    `;
+  }).join('');
+
+  renderShell(`
+    <div style="overflow-x:auto;">
+      <table style="width:100%; border-collapse:collapse; font-size:0.76rem; text-align:left;">
+        <thead>
+          <tr style="color:#64748b; font-size:0.65rem; border-bottom:1px solid rgba(255,255,255,0.08);">
+            <th style="padding:5px 8px;">#</th>
+            <th style="padding:5px 8px;">CICLISTA</th>
+            <th style="padding:5px 8px;">DATA</th>
+            <th style="padding:5px 8px;">TEMPO</th>
+            <th style="padding:5px 8px;">VEL. MÉD</th>
+            <th style="padding:5px 8px;">POTÊNCIA</th>
+          </tr>
+        </thead>
+        <tbody>${trs}</tbody>
+      </table>
+    </div>
+  `);
 };
 
 window.initTelemetriaTab = function() {

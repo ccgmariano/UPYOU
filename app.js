@@ -497,7 +497,7 @@ window.loadTelemetryForActivityOnDemand = async function(act) {
     }
   } catch (e) {}
 
-  // 2. Baixa do Supabase Storage se não existir localmente ou se o cache local for anterior ao GPS
+  // 2. Baixa do R2 / Supabase Storage se não existir localmente ou se o cache local for anterior ao GPS
   if (typeof window.downloadTelemetryStreamFromSupabase === 'function') {
     const cloudStream = await window.downloadTelemetryStreamFromSupabase(uKey);
     if (Array.isArray(cloudStream) && cloudStream.length > 0) {
@@ -578,7 +578,6 @@ async function syncWithSupabaseCloud() {
             changed = true;
           }
         });
-        // Já libera e atualiza o painel a cada lote (permite usar durante o 1º download)
         if (changed) applyProgressiveUpdate();
       }
     });
@@ -822,7 +821,8 @@ async function parseGarminJsonToActivity(data, fallbackId) {
         altitude: s.elevationInMeters !== undefined ? s.elevationInMeters : null,
         lat,
         lon,
-        bearing: lastBearing
+        bearing: lastBearing,
+        temp: s.airTemperatureCelcius !== undefined ? s.airTemperatureCelcius : undefined
       });
     }
   }
@@ -1038,12 +1038,12 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
       await saveToDB(dbActivities, false);
 
       if (importedZipActs.length > 0 && typeof window.upsertActivitiesToSupabase === 'function') {
-        progressText.innerText = "A enviar histórico para a nuvem Supabase...";
+        progressText.innerText = "A enviar histórico para a nuvem...";
         document.getElementById('progressArea').style.display = 'block';
         progressFill.style.width = '100%';
         await window.upsertActivitiesToSupabase(importedZipActs, (done, total) => {
-          progressText.innerText = `A sincronizar com a nuvem Supabase: ${done} de ${total}...`;
-        }).catch(e => console.warn('Aviso upload Supabase:', e));
+          progressText.innerText = `A sincronizar com a nuvem: ${done} de ${total}...`;
+        }).catch(e => console.warn('Aviso upload nuvem:', e));
         document.getElementById('progressArea').style.display = 'none';
       }
 
@@ -1131,6 +1131,21 @@ function parseFitNative(u8) {
             }
             else if (f.num === 0) lat = (signedVal !== 0x7FFFFFFF && signedVal !== 0) ? signedVal * (180 / Math.pow(2, 31)) : 0;
             else if (f.num === 1) lon = (signedVal !== 0x7FFFFFFF && signedVal !== 0) ? signedVal * (180 / Math.pow(2, 31)) : 0;
+            // --- CAMPOS EXTRAS DO CICLOCOMPUTADOR ---
+            else if (f.num === 13 && signedVal !== 127 && signedVal >= -30 && signedVal <= 70) rec.temp = signedVal;
+            else if (f.num === 30 && val !== 0xFF) {
+              const pct = val & 0x7F;
+              if (pct <= 100) rec.lr = (val & 0x80) ? (100 - pct) : pct;
+            }
+            else if (f.num === 43 && val !== 0xFF && val <= 200) rec.lTe = val / 2;
+            else if (f.num === 44 && val !== 0xFF && val <= 200) rec.rTe = val / 2;
+            else if (f.num === 45 && val !== 0xFF && val <= 200) rec.lPs = val / 2;
+            else if (f.num === 46 && val !== 0xFF && val <= 200) rec.rPs = val / 2;
+            else if (f.num === 47 && val !== 0xFF && val <= 200) rec.cPs = val / 2;
+            else if (f.num === 67 && signedVal !== 127 && signedVal >= -50 && signedVal <= 50) rec.lPco = signedVal;
+            else if (f.num === 68 && signedVal !== 127 && signedVal >= -50 && signedVal <= 50) rec.rPco = signedVal;
+            else if (f.num === 108 && val !== 0xFFFF && val <= 10000) rec.resp = val / 100;
+            else if (f.num === 139 && val !== 0xFFFF && val >= 3000 && val <= 4500) rec.coreT = val / 100;
           }
         }
         if (isRec && rec.timestamp > 0) {
@@ -1502,7 +1517,6 @@ function processGlobalMetrics() {
     cachedFtpHistory.push({ date: curr.dateObj, ftp: rollingFtp, lthr: rollingLthr });
   }
 
-  // Aplica LTHR Consenso automaticamente se a opção estiver ativada
   if (typeof applyGlobalLthrMode === 'function' && localStorage.getItem('upyou_use_lthr_consensus') === 'true') {
     const savedCons = parseInt(localStorage.getItem('upyou_lthr_consensus_val'), 10);
     if (savedCons >= 120 && savedCons < 215) {

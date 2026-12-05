@@ -1,4 +1,4 @@
-// Motor Físico, Biométrico, Integração Meteorológica ERA5, Telemetria 5s (com Cadência RPM, GPS e Mini-Rota) e Auto-Calibrador
+// Motor Físico, Biométrico, Integração Meteorológica ERA5, Telemetria 5s (com Cadência RPM, GPS, Campos Extras e Mini-Rota) e Auto-Calibrador
 
 window.userPowerConfig = {
   bikeType: 'road',
@@ -382,7 +382,7 @@ window.calculateBearingDeg = function(lat1, lon1, lat2, lon2) {
   return (brng + 360) % 360;
 };
 
-// --- MOTOR FÍSICO + TELEMETRIA 5s (INCLUINDO CADÊNCIA RPM, GPS E MINI-ROTA) ---
+// --- MOTOR FÍSICO + TELEMETRIA 5s (INCLUINDO CADÊNCIA RPM, GPS, CAMPOS EXTRAS E MINI-ROTA) ---
 window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDateObj) {
   if (!records || records.length === 0) return { simRecords: [], telemetry15s: [], miniRoute: [], isIndoor: false };
   const cfg = window.userPowerConfig;
@@ -560,11 +560,15 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
     simRecords[i] = { ...r, power: Math.round(totalWatts) };
   }
 
-  // Série de Telemetria Compacta a cada 5s (com Cadência RPM e Coordenadas GPS)
+  // Série de Telemetria Compacta a cada 5s (com Cadência RPM, GPS e Campos Extras)
   const telemetry15s = [];
   let accDt = 0, sumPReal = 0, sumPEst = 0, sumHr = 0, cntHr = 0, sumCad = 0, cntCad = 0, sumSpd = 0, sumAlt = 0, cntAlt = 0, sumWind = 0, sumGrade = 0;
   let lastDistMeters = 0;
   let lastLat = null, lastLon = null;
+
+  const extraFields = ['temp', 'lr', 'lTe', 'rTe', 'lPs', 'rPs', 'cPs', 'lPco', 'rPco', 'resp', 'coreT'];
+  const extraSums = {};
+  const extraCnts = {};
 
   for (let i = 0; i < n; i++) {
     const rOrig = records[i];
@@ -598,6 +602,13 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
       lastLon = rOrig.lon;
     }
 
+    for (const k of extraFields) {
+      if (rOrig[k] !== undefined && rOrig[k] !== null && !isNaN(rOrig[k])) {
+        extraSums[k] = (extraSums[k] || 0) + rOrig[k] * dt;
+        extraCnts[k] = (extraCnts[k] || 0) + dt;
+      }
+    }
+
     if (accDt >= 5) {
       const ptObj = {
         km: parseFloat((lastDistMeters / 1000).toFixed(2)),
@@ -615,6 +626,13 @@ window.simulatePowerAndTelemetry = function(records, weatherHourly, fallbackDate
       if (!isIndoor && lastLat !== null && lastLon !== null) {
         ptObj.lat = parseFloat(lastLat.toFixed(5));
         ptObj.lng = parseFloat(lastLon.toFixed(5));
+      }
+      for (const k of extraFields) {
+        if (extraCnts[k] > 0) {
+          ptObj[k] = parseFloat((extraSums[k] / extraCnts[k]).toFixed(1));
+          extraSums[k] = 0;
+          extraCnts[k] = 0;
+        }
       }
       telemetry15s.push(ptObj);
       accDt = 0; sumPReal = 0; sumPEst = 0; sumHr = 0; cntHr = 0; sumCad = 0; cntCad = 0; sumSpd = 0; sumAlt = 0; cntAlt = 0; sumWind = 0; sumGrade = 0;

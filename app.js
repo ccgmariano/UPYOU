@@ -959,6 +959,16 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
   const file = event.target.files[0];
   if (!file) return;
 
+  const lowerName = file.name.toLowerCase();
+  const isSingleFit = lowerName.endsWith('.fit') || lowerName.endsWith('.fit.gz');
+  const isZip = lowerName.endsWith('.zip');
+
+  if (!isSingleFit && !isZip) {
+    alert('Formato não suportado. Selecione um arquivo .fit, .fit.gz ou .zip do Strava.');
+    event.target.value = '';
+    return;
+  }
+
   document.getElementById('summaryArea').style.display = 'none';
   document.getElementById('progressArea').style.display = 'block';
   const msgEl = document.getElementById('statusMsg');
@@ -970,66 +980,137 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
 
   setTimeout(async () => {
     try {
-      progressText.innerText = "A carregar o ZIP para a memória...";
-      const jszip = new JSZip();
-      const zip = await jszip.loadAsync(file);
-
-      let csvEntry = null;
-      zip.forEach((path, entry) => { if (path.toLowerCase().includes('activities.csv')) csvEntry = entry; });
-      if (!csvEntry) throw new Error("O ficheiro 'activities.csv' não foi encontrado.");
-
-      const csvText = await csvEntry.async("string");
-      const lines = csvText.split('\n');
-      let queue = [];
-
-      for (let i = 1; i < lines.length; i++) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        let cols = [];
-        let inQuote = false, val = '';
-        for (let ch of line) {
-          if (inQuote) { if (ch === '"') inQuote = false; else val += ch; }
-          else { if (ch === '"') inQuote = true; else if (ch === ',') { cols.push(val); val = ''; } else val += ch; }
-        }
-        cols.push(val);
-        const filePath = cols.find(c => c && c.toLowerCase().includes('activities/') && (c.toLowerCase().endsWith('.fit.gz') || c.toLowerCase().endsWith('.fit')));
-        if (filePath) queue.push({ date: cols[1] || 'Data', name: cols[2] || 'Pedalada', file: filePath });
-      }
-
       const existingByKey = new Map();
       const getKey = (a) => typeof window.getActivityUniqueKey === 'function'
         ? window.getActivityUniqueKey(a)
         : String(a.garminId || a.file || `${a.date}_${a.name}`);
       dbActivities.forEach(a => existingByKey.set(getKey(a), a));
 
-      const importedZipActs = [];
+      const importedActs = [];
 
-      for (let i = 0; i < queue.length; i++) {
-        const task = queue[i];
-        progressText.innerText = `A processar fisiologia, altimetria, cadência e vento (ERA5): ${i + 1} de ${queue.length}...`;
-        progressFill.style.width = `${((i + 1) / queue.length) * 100}%`;
+      if (isSingleFit) {
+        progressText.innerText = `A processar atividade: ${file.name}...`;
+        progressFill.style.width = '50%';
 
-        let zipEntry = null;
-        zip.forEach((path, entry) => { if (path.toLowerCase().includes(task.file.toLowerCase())) zipEntry = entry; });
+        const buf = await file.arrayBuffer();
+        let decompressed = new Uint8Array(buf);
+        if (lowerName.endsWith('.gz')) decompressed = pako.inflate(decompressed);
 
-        if (zipEntry) {
-          try {
-            const rawData = await zipEntry.async("uint8array");
-            let decompressed = rawData;
-            if (task.file.toLowerCase().endsWith('.gz')) decompressed = pako.inflate(rawData);
-            const records = parseFitNative(decompressed);
-            const dateObj = parseStravaDate(task.date);
-            const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
-            const activeMetrics = realMetrics || estMetrics;
-            if (activeMetrics) {
-              const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, miniRoute, hasSavedTelemetry: telemetry15s.length > 0, telemetryVersion: CURRENT_TELEMETRY_VERSION, dateObj, source: 'strava' };
-              existingByKey.set(getKey(actObj), actObj);
-              importedZipActs.push(actObj);
-            }
-          } catch (e) { console.warn(`Aviso: ${task.file}`); }
+        const records = parseFitNative(decompressed);
+        if (!records || records.length === 0) throw new Error('Nenhum dado de telemetria encontrado neste arquivo .FIT.');
+
+        // Timestamp FIT começa em 31/12/1989 00:00:00 UTC (offset 631065600s)
+        const firstTs = records[0].timestamp;
+        const dateObj = firstTs > 0
+          ? new Date((firstTs + 631065600) * 1000)
+          : new Date(file.lastModified || Date.now());
+
+        const dateStr = dateObj.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
+        const cleanName = file.name.replace(/\.fit(\.gz)?$/i, '').replace(/[_-]+/g, ' ').trim() || 'Pedalada';
+
+        const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
+        const activeMetrics = realMetrics || estMetrics;
+        if (!activeMetrics) throw new Error('Não foi possível calcular métricas para esta atividade.');
+
+        const actObj = {
+          date: dateStr,
+          name: cleanName,
+          file: `activities/${file.name}`,
+          metrics: activeMetrics,
+          realMetrics,
+          estMetrics,
+          telemetry15s,
+          miniRoute,
+          hasSavedTelemetry: telemetry15s.length > 0,
+          telemetryVersion: CURRENT_TELEMETRY_VERSION,
+          dateObj,
+          source: 'fit'
+        };
+
+        existingByKey.set(getKey(actObj), actObj);
+        importedActs.push(actObj);
+        progressFill.style.width = '100%';
+      } else {
+        progressText.innerText = "A carregar o ZIP para a memória...";
+        const jszip = new JSZip();
+        const zip = await jszip.loadAsync(file);
+
+        let csvEntry = null;
+        zip.forEach((path, entry) => { if (path.toLowerCase().includes('activities.csv')) csvEntry = entry; });
+        if (!csvEntry) throw new Error("O ficheiro 'activities.csv' não foi encontrado.");
+
+        const csvText = await csvEntry.async("string");
+        const lines = csvText.split('\n');
+        let queue = [];
+
+        for (let i = 1; i < lines.length; i++) {
+          const line = lines[i].trim();
+          if (!line) continue;
+          let cols = [];
+          let inQuote = false, val = '';
+          for (let ch of line) {
+            if (inQuote) { if (ch === '"') inQuote = false; else val += ch; }
+            else { if (ch === '"') inQuote = true; else if (ch === ',') { cols.push(val); val = ''; } else val += ch; }
+          }
+          cols.push(val);
+          const filePath = cols.find(c => c && c.toLowerCase().includes('activities/') && (c.toLowerCase().endsWith('.fit.gz') || c.toLowerCase().endsWith('.fit')));
+          if (filePath) queue.push({ date: cols[1] || 'Data', name: cols[2] || 'Pedalada', file: filePath });
         }
-        if (i % 5 === 0) await new Promise(r => setTimeout(r, 1));
+
+        for (let i = 0; i < queue.length; i++) {
+          const task = queue[i];
+          progressText.innerText = `A processar fisiologia, altimetria, cadência e vento (ERA5): ${i + 1} de ${queue.length}...`;
+          progressFill.style.width = `${((i + 1) / queue.length) * 100}%`;
+
+          let zipEntry = null;
+          zip.forEach((path, entry) => { if (path.toLowerCase().includes(task.file.toLowerCase())) zipEntry = entry; });
+
+          if (zipEntry) {
+            try {
+              const rawData = await zipEntry.async("uint8array");
+              let decompressed = rawData;
+              if (task.file.toLowerCase().endsWith('.gz')) decompressed = pako.inflate(rawData);
+              const records = parseFitNative(decompressed);
+              const dateObj = parseStravaDate(task.date);
+              const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
+              const activeMetrics = realMetrics || estMetrics;
+              if (activeMetrics) {
+                const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, miniRoute, hasSavedTelemetry: telemetry15s.length > 0, telemetryVersion: CURRENT_TELEMETRY_VERSION, dateObj, source: 'strava' };
+                existingByKey.set(getKey(actObj), actObj);
+                importedActs.push(actObj);
+              }
+            } catch (e) { console.warn(`Aviso: ${task.file}`); }
+          }
+          if (i % 5 === 0) await new Promise(r => setTimeout(r, 1));
+        }
       }
+
+      dbActivities = Array.from(existingByKey.values());
+      document.getElementById('progressArea').style.display = 'none';
+      if (typeof window.applyGlobalPowerSource === 'function') window.applyGlobalPowerSource();
+      processGlobalMetrics();
+      await saveToDB(dbActivities, false);
+
+      if (importedActs.length > 0 && typeof window.upsertActivitiesToSupabase === 'function') {
+        progressText.innerText = "A enviar para a nuvem...";
+        document.getElementById('progressArea').style.display = 'block';
+        progressFill.style.width = '100%';
+        await window.upsertActivitiesToSupabase(importedActs, (done, total) => {
+          progressText.innerText = `A sincronizar com a nuvem: ${done} de ${total}...`;
+        }).catch(e => console.warn('Aviso upload nuvem:', e));
+        document.getElementById('progressArea').style.display = 'none';
+      }
+
+      document.getElementById('summaryArea').style.display = 'block';
+      renderSummaryTable();
+      updateDynamicCharts();
+      event.target.value = '';
+
+    } catch (err) {
+      msgEl.style.color = '#ef4444'; msgEl.innerText = 'Erro Crítico: ' + err.message; progressText.innerText = 'Interrompido.';
+    }
+  }, 500);
+});
 
       dbActivities = Array.from(existingByKey.values());
       document.getElementById('progressArea').style.display = 'none';

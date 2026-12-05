@@ -1,10 +1,14 @@
-// Módulo de sincronização em nuvem do UpYou via Supabase (PostgreSQL + Storage + PostGIS Ranking Instantâneo)
+// Módulo de sincronização em nuvem do UpYou via Supabase (PostgreSQL + PostGIS) + Cloudflare R2 (Telemetria)
 const SUPABASE_URL = "https://aigyyfjaclbsofqfbzhy.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_K0x2DfxGmWNObCkGODdtDw_MNLd2GKI";
 const SUPABASE_ACTIVITIES_TABLE = "upyou_activities";
 const SUPABASE_TELEMETRY_BUCKET = "telemetry-streams";
 const SUPABASE_PROFILES_TABLE = "upyou_profiles";
 const SUPABASE_ROUTE_INDEX_TABLE = "upyou_route_index";
+
+// Cloudflare R2 (Leitura pública zero-egress + Worker para upload/delete)
+const R2_PUBLIC_URL = "https://pub-b4543846b9ef4bef8aa055be8b573346.r2.dev";
+const R2_WORKER_URL = "https://upyou-r2-upload.cristiano14053.workers.dev";
 
 function getSupabaseHeaders(extra = {}) {
   return {
@@ -224,34 +228,46 @@ window.indexLocalRoutesToSupabase = async function(onProgress = null) {
   return indexed;
 };
 
+// Envia o JSON de telemetria para o Cloudflare R2 via Worker
 window.uploadTelemetryStreamToSupabase = async function(activityKey, stream) {
   if (!currentUserId || !activityKey || !Array.isArray(stream) || stream.length === 0) return false;
   try {
     const path = getTelemetryStoragePath(currentUserId, activityKey);
-    const url = `${SUPABASE_URL}/storage/v1/object/${SUPABASE_TELEMETRY_BUCKET}/${path}`;
+    const url = `${R2_WORKER_URL}/${path}`;
     const res = await fetch(url, {
-      method: "POST",
+      method: "PUT",
       headers: {
-        apikey: SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-        "Content-Type": "application/json",
-        "x-upsert": "true"
+        "Content-Type": "application/json"
       },
       body: JSON.stringify(stream)
     });
     return res.ok;
   } catch (e) {
-    console.warn("Falha ao enviar telemetria ao Supabase Storage:", e);
+    console.warn("Falha ao enviar telemetria ao Cloudflare R2:", e);
     return false;
   }
 };
 
+// Baixa o JSON de telemetria primeiro do Cloudflare R2; se ainda não estiver lá, busca no Supabase e migra para o R2
 window.downloadTelemetryStreamFromSupabase = async function(activityKey) {
   if (!currentUserId || !activityKey) return null;
+  const path = getTelemetryStoragePath(currentUserId, activityKey);
+
+  // 1. Tenta ler do Cloudflare R2 (zero egress)
   try {
-    const path = getTelemetryStoragePath(currentUserId, activityKey);
-    const url = `${SUPABASE_URL}/storage/v1/object/${SUPABASE_TELEMETRY_BUCKET}/${path}`;
-    const res = await fetch(url, {
+    const r2Res = await fetch(`${R2_PUBLIC_URL}/${path}`, { method: "GET" });
+    if (r2Res.ok) {
+      const data = await r2Res.json();
+      if (Array.isArray(data)) return data;
+    }
+  } catch (e) {
+    console.warn("Falha ao ler telemetria do Cloudflare R2:", e);
+  }
+
+  // 2. Fallback: se a atividade ainda estiver só no Supabase Storage antigo, baixa de lá e copia para o R2
+  try {
+    const supaUrl = `${SUPABASE_URL}/storage/v1/object/${SUPABASE_TELEMETRY_BUCKET}/${path}`;
+    const res = await fetch(supaUrl, {
       method: "GET",
       headers: {
         apikey: SUPABASE_ANON_KEY,
@@ -260,9 +276,13 @@ window.downloadTelemetryStreamFromSupabase = async function(activityKey) {
     });
     if (!res.ok) return null;
     const data = await res.json();
-    return Array.isArray(data) ? data : null;
+    if (Array.isArray(data)) {
+      window.uploadTelemetryStreamToSupabase(activityKey, data).catch(() => {});
+      return data;
+    }
+    return null;
   } catch (e) {
-    console.warn("Falha ao baixar telemetria do Supabase Storage:", e);
+    console.warn("Falha ao baixar telemetria do fallback Supabase Storage:", e);
     return null;
   }
 };
@@ -399,6 +419,13 @@ window.deleteActivityFromSupabase = async function(activityKey) {
   }).catch(() => {});
 
   const path = getTelemetryStoragePath(currentUserId, activityKey);
+
+  // Remove do Cloudflare R2
+  await fetch(`${R2_WORKER_URL}/${path}`, {
+    method: "DELETE"
+  }).catch(() => {});
+
+  // Remove também do Supabase Storage legado (se existir)
   await fetch(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_TELEMETRY_BUCKET}/${path}`, {
     method: "DELETE",
     headers: {

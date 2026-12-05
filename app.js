@@ -955,16 +955,87 @@ window.syncFiltersAndUpdate = function(value) {
   updateDynamicCharts();
 };
 
+function parseGpxNative(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+  const trkName = doc.querySelector('trk > name')?.textContent?.trim() || '';
+  const trkpts = doc.getElementsByTagName('trkpt');
+  const records = [];
+
+  let prevLat = null, prevLon = null, prevTime = null, cumDist = 0, lastBearing = null;
+
+  const getTagNum = (el, names) => {
+    for (const tag of names) {
+      const node = el.getElementsByTagNameNS('*', tag)[0] || el.getElementsByTagName(tag)[0];
+      if (node && node.textContent !== '') {
+        const v = parseFloat(node.textContent);
+        if (!isNaN(v)) return v;
+      }
+    }
+    return null;
+  };
+
+  for (let i = 0; i < trkpts.length; i++) {
+    const pt = trkpts[i];
+    const lat = parseFloat(pt.getAttribute('lat')) || 0;
+    const lon = parseFloat(pt.getAttribute('lon')) || 0;
+    const timeStr = pt.getElementsByTagName('time')[0]?.textContent;
+    if (!timeStr) continue;
+
+    const ts = Math.floor(new Date(timeStr).getTime() / 1000);
+    if (isNaN(ts)) continue;
+
+    const alt = getTagNum(pt, ['ele']);
+    const hr = getTagNum(pt, ['hr']) || 0;
+    const cad = getTagNum(pt, ['cad']);
+    const power = getTagNum(pt, ['power', 'watts']) || 0;
+    const temp = getTagNum(pt, ['atemp', 'temp']);
+
+    let speed = 0;
+    if (prevLat !== null && prevTime !== null && ts > prevTime && lat !== 0 && lon !== 0) {
+      const distKm = getDistanceFromLatLonInKm(prevLat, prevLon, lat, lon);
+      const distM = distKm * 1000;
+      cumDist += distM;
+      speed = distKm / ((ts - prevTime) / 3600);
+      if (speed > 130) speed = 0;
+      if (distM >= 3.0 && typeof window.calculateBearingDeg === 'function') {
+        lastBearing = window.calculateBearingDeg(prevLat, prevLon, lat, lon);
+      }
+    }
+
+    if (lat !== 0 && lon !== 0) { prevLat = lat; prevLon = lon; }
+    prevTime = ts;
+
+    const rec = {
+      timestamp: ts,
+      power,
+      hr,
+      cad: cad !== null ? cad : 0,
+      hasCadSensor: cad !== null,
+      speed,
+      distance: cumDist,
+      altitude: alt,
+      lat,
+      lon,
+      bearing: lastBearing
+    };
+    if (temp !== null && temp >= -30 && temp <= 70) rec.temp = temp;
+    records.push(rec);
+  }
+
+  return { records, trkName };
+}
+
 document.getElementById('zipInput').addEventListener('change', async (event) => {
   const file = event.target.files[0];
   if (!file) return;
 
   const lowerName = file.name.toLowerCase();
   const isSingleFit = lowerName.endsWith('.fit') || lowerName.endsWith('.fit.gz');
+  const isSingleGpx = lowerName.endsWith('.gpx');
   const isZip = lowerName.endsWith('.zip');
 
-  if (!isSingleFit && !isZip) {
-    alert('Formato não suportado. Selecione um arquivo .fit, .fit.gz ou .zip do Strava.');
+  if (!isSingleFit && !isSingleGpx && !isZip) {
+    alert('Formato não suportado. Selecione .fit, .fit.gz, .gpx ou .zip do Strava.');
     event.target.value = '';
     return;
   }
@@ -988,33 +1059,42 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
 
       const importedActs = [];
 
-      if (isSingleFit) {
+      if (isSingleFit || isSingleGpx) {
         progressText.innerText = `A processar atividade: ${file.name}...`;
         progressFill.style.width = '50%';
 
-        const buf = await file.arrayBuffer();
-        let decompressed = new Uint8Array(buf);
-        if (lowerName.endsWith('.gz')) decompressed = pako.inflate(decompressed);
+        let records = [];
+        let dateObj = new Date(file.lastModified || Date.now());
+        let actName = file.name.replace(/\.(fit(\.gz)?|gpx)$/i, '').replace(/[_-]+/g, ' ').trim() || 'Pedalada';
 
-        const records = parseFitNative(decompressed);
-        if (!records || records.length === 0) throw new Error('Nenhum dado de telemetria encontrado neste arquivo .FIT.');
+        if (isSingleGpx) {
+          const xmlText = await file.text();
+          const parsed = parseGpxNative(xmlText);
+          records = parsed.records;
+          if (parsed.trkName) actName = parsed.trkName;
+          if (records.length > 0 && records[0].timestamp > 0) {
+            dateObj = new Date(records[0].timestamp * 1000);
+          }
+        } else {
+          const buf = await file.arrayBuffer();
+          let decompressed = new Uint8Array(buf);
+          if (lowerName.endsWith('.gz')) decompressed = pako.inflate(decompressed);
+          records = parseFitNative(decompressed);
+          if (records.length > 0 && records[0].timestamp > 0) {
+            dateObj = new Date((records[0].timestamp + 631065600) * 1000);
+          }
+        }
 
-        // Timestamp FIT começa em 31/12/1989 00:00:00 UTC (offset 631065600s)
-        const firstTs = records[0].timestamp;
-        const dateObj = firstTs > 0
-          ? new Date((firstTs + 631065600) * 1000)
-          : new Date(file.lastModified || Date.now());
+        if (!records || records.length === 0) throw new Error('Nenhum dado de telemetria encontrado neste arquivo.');
 
         const dateStr = dateObj.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
-        const cleanName = file.name.replace(/\.fit(\.gz)?$/i, '').replace(/[_-]+/g, ' ').trim() || 'Pedalada';
-
         const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
         const activeMetrics = realMetrics || estMetrics;
         if (!activeMetrics) throw new Error('Não foi possível calcular métricas para esta atividade.');
 
         const actObj = {
           date: dateStr,
-          name: cleanName,
+          name: actName,
           file: `activities/${file.name}`,
           metrics: activeMetrics,
           realMetrics,
@@ -1024,7 +1104,7 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
           hasSavedTelemetry: telemetry15s.length > 0,
           telemetryVersion: CURRENT_TELEMETRY_VERSION,
           dateObj,
-          source: 'fit'
+          source: isSingleGpx ? 'gpx' : 'fit'
         };
 
         existingByKey.set(getKey(actObj), actObj);
@@ -1096,33 +1176,6 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
         document.getElementById('progressArea').style.display = 'block';
         progressFill.style.width = '100%';
         await window.upsertActivitiesToSupabase(importedActs, (done, total) => {
-          progressText.innerText = `A sincronizar com a nuvem: ${done} de ${total}...`;
-        }).catch(e => console.warn('Aviso upload nuvem:', e));
-        document.getElementById('progressArea').style.display = 'none';
-      }
-
-      document.getElementById('summaryArea').style.display = 'block';
-      renderSummaryTable();
-      updateDynamicCharts();
-      event.target.value = '';
-
-    } catch (err) {
-      msgEl.style.color = '#ef4444'; msgEl.innerText = 'Erro Crítico: ' + err.message; progressText.innerText = 'Interrompido.';
-    }
-  }, 500);
-});
-
-      dbActivities = Array.from(existingByKey.values());
-      document.getElementById('progressArea').style.display = 'none';
-      if (typeof window.applyGlobalPowerSource === 'function') window.applyGlobalPowerSource();
-      processGlobalMetrics();
-      await saveToDB(dbActivities, false);
-
-      if (importedZipActs.length > 0 && typeof window.upsertActivitiesToSupabase === 'function') {
-        progressText.innerText = "A enviar histórico para a nuvem...";
-        document.getElementById('progressArea').style.display = 'block';
-        progressFill.style.width = '100%';
-        await window.upsertActivitiesToSupabase(importedZipActs, (done, total) => {
           progressText.innerText = `A sincronizar com a nuvem: ${done} de ${total}...`;
         }).catch(e => console.warn('Aviso upload nuvem:', e));
         document.getElementById('progressArea').style.display = 'none';

@@ -292,7 +292,6 @@ async function syncUserProfileFromCloud() {
   const cloudRow = await window.fetchUserProfileFromSupabase();
 
   if (!cloudRow || !cloudRow.settings || Object.keys(cloudRow.settings).length === 0) {
-    // Primeiro acesso sem perfil na nuvem: envia os dados locais atuais
     await window.syncUserProfileToCloud();
     return;
   }
@@ -333,7 +332,6 @@ async function syncUserProfileFromCloud() {
   }
 }
 
-// Salva na nuvem automaticamente quando qualquer campo do perfil mudar
 window.addEventListener('DOMContentLoaded', () => {
   ['totalWeightInput', 'userHeightInput', 'userAgeInput', 'maxHrInput', 'bikeTypeSelect'].forEach(id => {
     const el = document.getElementById(id);
@@ -964,9 +962,12 @@ function parseGpxNative(xmlText) {
   let prevLat = null, prevLon = null, prevTime = null, cumDist = 0, lastBearing = null;
 
   const getTagNum = (el, names) => {
-    for (const tag of names) {
-      const node = el.getElementsByTagNameNS('*', tag)[0] || el.getElementsByTagName(tag)[0];
-      if (node && node.textContent !== '') {
+    const lowerTargets = names.map(n => n.toLowerCase());
+    const allDescendants = el.getElementsByTagName('*');
+    for (let j = 0; j < allDescendants.length; j++) {
+      const node = allDescendants[j];
+      const localName = (node.localName || node.tagName || '').split(':').pop().toLowerCase();
+      if (lowerTargets.includes(localName) && node.textContent !== '') {
         const v = parseFloat(node.textContent);
         if (!isNaN(v)) return v;
       }
@@ -986,8 +987,9 @@ function parseGpxNative(xmlText) {
 
     const alt = getTagNum(pt, ['ele']);
     const hr = getTagNum(pt, ['hr']) || 0;
-    const cad = getTagNum(pt, ['cad']);
-    const power = getTagNum(pt, ['power', 'watts']) || 0;
+    const cad = getTagNum(pt, ['cad', 'cadence']);
+    const powerRaw = getTagNum(pt, ['power', 'watts']);
+    const power = (powerRaw !== null && powerRaw >= 0 && powerRaw < 3000) ? powerRaw : 0;
     const temp = getTagNum(pt, ['atemp', 'temp']);
 
     let speed = 0;
@@ -1025,6 +1027,17 @@ function parseGpxNative(xmlText) {
   return { records, trkName };
 }
 
+function formatSingleActivityName(rawFileName) {
+  let clean = rawFileName
+    .replace(/\.(fit(\.gz)?|gpx)$/i, '')
+    .replace(/_activity$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  if (!clean) return 'Pedalada';
+  if (/^\d+$/.test(clean)) return `Pedalada ${clean}`;
+  return clean;
+}
+
 document.getElementById('zipInput').addEventListener('change', async (event) => {
   const file = event.target.files[0];
   if (!file) return;
@@ -1035,7 +1048,7 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
   const isZip = lowerName.endsWith('.zip');
 
   if (!isSingleFit && !isSingleGpx && !isZip) {
-    alert('Formato não suportado. Selecione .fit, .fit.gz, .gpx ou .zip do Strava.');
+    alert('Formato não suportado. Selecione .fit, .fit.gz, .gpx ou .zip.');
     event.target.value = '';
     return;
   }
@@ -1065,7 +1078,7 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
 
         let records = [];
         let dateObj = new Date(file.lastModified || Date.now());
-        let actName = file.name.replace(/\.(fit(\.gz)?|gpx)$/i, '').replace(/[_-]+/g, ' ').trim() || 'Pedalada';
+        let actName = formatSingleActivityName(file.name);
 
         if (isSingleGpx) {
           const xmlText = await file.text();
@@ -1116,52 +1129,135 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
         const zip = await jszip.loadAsync(file);
 
         let csvEntry = null;
-        zip.forEach((path, entry) => { if (path.toLowerCase().includes('activities.csv')) csvEntry = entry; });
-        if (!csvEntry) throw new Error("O ficheiro 'activities.csv' não foi encontrado.");
+        zip.forEach((path, entry) => {
+          if (!entry.dir && path.toLowerCase().includes('activities.csv')) csvEntry = entry;
+        });
 
-        const csvText = await csvEntry.async("string");
-        const lines = csvText.split('\n');
-        let queue = [];
+        if (csvEntry) {
+          // --- ZIP DE HISTÓRICO COMPLETO DO STRAVA ---
+          const csvText = await csvEntry.async("string");
+          const lines = csvText.split('\n');
+          let queue = [];
 
-        for (let i = 1; i < lines.length; i++) {
-          const line = lines[i].trim();
-          if (!line) continue;
-          let cols = [];
-          let inQuote = false, val = '';
-          for (let ch of line) {
-            if (inQuote) { if (ch === '"') inQuote = false; else val += ch; }
-            else { if (ch === '"') inQuote = true; else if (ch === ',') { cols.push(val); val = ''; } else val += ch; }
+          for (let i = 1; i < lines.length; i++) {
+            const line = lines[i].trim();
+            if (!line) continue;
+            let cols = [];
+            let inQuote = false, val = '';
+            for (let ch of line) {
+              if (inQuote) { if (ch === '"') inQuote = false; else val += ch; }
+              else { if (ch === '"') inQuote = true; else if (ch === ',') { cols.push(val); val = ''; } else val += ch; }
+            }
+            cols.push(val);
+            const filePath = cols.find(c => c && c.toLowerCase().includes('activities/') && (c.toLowerCase().endsWith('.fit.gz') || c.toLowerCase().endsWith('.fit')));
+            if (filePath) queue.push({ date: cols[1] || 'Data', name: cols[2] || 'Pedalada', file: filePath });
           }
-          cols.push(val);
-          const filePath = cols.find(c => c && c.toLowerCase().includes('activities/') && (c.toLowerCase().endsWith('.fit.gz') || c.toLowerCase().endsWith('.fit')));
-          if (filePath) queue.push({ date: cols[1] || 'Data', name: cols[2] || 'Pedalada', file: filePath });
-        }
 
-        for (let i = 0; i < queue.length; i++) {
-          const task = queue[i];
-          progressText.innerText = `A processar fisiologia, altimetria, cadência e vento (ERA5): ${i + 1} de ${queue.length}...`;
-          progressFill.style.width = `${((i + 1) / queue.length) * 100}%`;
+          for (let i = 0; i < queue.length; i++) {
+            const task = queue[i];
+            progressText.innerText = `A processar fisiologia, altimetria, cadência e vento (ERA5): ${i + 1} de ${queue.length}...`;
+            progressFill.style.width = `${((i + 1) / queue.length) * 100}%`;
 
-          let zipEntry = null;
-          zip.forEach((path, entry) => { if (path.toLowerCase().includes(task.file.toLowerCase())) zipEntry = entry; });
+            let zipEntry = null;
+            zip.forEach((path, entry) => {
+              if (!entry.dir && path.toLowerCase().includes(task.file.toLowerCase())) zipEntry = entry;
+            });
 
-          if (zipEntry) {
+            if (zipEntry) {
+              try {
+                const rawData = await zipEntry.async("uint8array");
+                let decompressed = rawData;
+                if (task.file.toLowerCase().endsWith('.gz')) decompressed = pako.inflate(rawData);
+                const records = parseFitNative(decompressed);
+                const dateObj = parseStravaDate(task.date);
+                const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
+                const activeMetrics = realMetrics || estMetrics;
+                if (activeMetrics) {
+                  const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, miniRoute, hasSavedTelemetry: telemetry15s.length > 0, telemetryVersion: CURRENT_TELEMETRY_VERSION, dateObj, source: 'strava' };
+                  existingByKey.set(getKey(actObj), actObj);
+                  importedActs.push(actObj);
+                }
+              } catch (e) { console.warn(`Aviso: ${task.file}`); }
+            }
+            if (i % 5 === 0) await new Promise(r => setTimeout(r, 1));
+          }
+        } else {
+          // --- ZIP DE ATIVIDADE(S) AVULSA(S) (ex.: Exportar arquivo do Garmin Connect) ---
+          const activityEntries = [];
+          zip.forEach((path, entry) => {
+            if (entry.dir) return;
+            const lp = path.toLowerCase();
+            if (lp.endsWith('.fit') || lp.endsWith('.fit.gz') || lp.endsWith('.gpx')) {
+              activityEntries.push({ path, entry });
+            }
+          });
+
+          if (activityEntries.length === 0) {
+            throw new Error("Nenhum arquivo .fit, .fit.gz ou .gpx encontrado dentro do ZIP.");
+          }
+
+          for (let i = 0; i < activityEntries.length; i++) {
+            const { path, entry } = activityEntries[i];
+            const baseName = path.split('/').pop() || path;
+            const lp = baseName.toLowerCase();
+
+            progressText.innerText = `A processar atividade do ZIP (${i + 1} de ${activityEntries.length}): ${baseName}...`;
+            progressFill.style.width = `${((i + 1) / activityEntries.length) * 100}%`;
+
             try {
-              const rawData = await zipEntry.async("uint8array");
-              let decompressed = rawData;
-              if (task.file.toLowerCase().endsWith('.gz')) decompressed = pako.inflate(rawData);
-              const records = parseFitNative(decompressed);
-              const dateObj = parseStravaDate(task.date);
-              const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
-              const activeMetrics = realMetrics || estMetrics;
-              if (activeMetrics) {
-                const actObj = { ...task, metrics: activeMetrics, realMetrics, estMetrics, telemetry15s, miniRoute, hasSavedTelemetry: telemetry15s.length > 0, telemetryVersion: CURRENT_TELEMETRY_VERSION, dateObj, source: 'strava' };
-                existingByKey.set(getKey(actObj), actObj);
-                importedActs.push(actObj);
+              let records = [];
+              let dateObj = new Date(file.lastModified || Date.now());
+              let actName = formatSingleActivityName(baseName);
+              let src = 'fit';
+
+              if (lp.endsWith('.gpx')) {
+                src = 'gpx';
+                const xmlText = await entry.async('string');
+                const parsed = parseGpxNative(xmlText);
+                records = parsed.records;
+                if (parsed.trkName) actName = parsed.trkName;
+                if (records.length > 0 && records[0].timestamp > 0) {
+                  dateObj = new Date(records[0].timestamp * 1000);
+                }
+              } else {
+                const rawData = await entry.async('uint8array');
+                let decompressed = rawData;
+                if (lp.endsWith('.gz')) decompressed = pako.inflate(rawData);
+                records = parseFitNative(decompressed);
+                if (records.length > 0 && records[0].timestamp > 0) {
+                  dateObj = new Date((records[0].timestamp + 631065600) * 1000);
+                }
               }
-            } catch (e) { console.warn(`Aviso: ${task.file}`); }
+
+              if (records && records.length > 0) {
+                const dateStr = dateObj.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
+                const { realMetrics, estMetrics, telemetry15s, miniRoute } = await buildDualMetricsFromRecords(records, dateObj);
+                const activeMetrics = realMetrics || estMetrics;
+                if (activeMetrics) {
+                  const actObj = {
+                    date: dateStr,
+                    name: actName,
+                    file: `activities/${baseName}`,
+                    metrics: activeMetrics,
+                    realMetrics,
+                    estMetrics,
+                    telemetry15s,
+                    miniRoute,
+                    hasSavedTelemetry: telemetry15s.length > 0,
+                    telemetryVersion: CURRENT_TELEMETRY_VERSION,
+                    dateObj,
+                    source: src
+                  };
+                  existingByKey.set(getKey(actObj), actObj);
+                  importedActs.push(actObj);
+                }
+              }
+            } catch (e) { console.warn(`Aviso atividade ZIP: ${baseName}`, e); }
           }
-          if (i % 5 === 0) await new Promise(r => setTimeout(r, 1));
+
+          if (importedActs.length === 0) {
+            throw new Error('Não foi possível calcular métricas para a atividade dentro do ZIP.');
+          }
         }
       }
 

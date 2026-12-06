@@ -1,4 +1,4 @@
-// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet OSM Escuro + Painel Lateral Unificado + Ranking Instantâneo PostGIS)
+// Aba: Telemetria Multi-Camadas Matrix Neon Precision (Seleção Mouse + Toque Mobile com Ajuste Fino, Zoom Pinça/Scroll, Eixo Tempo+Km, Resolução Dinâmica 5s/15s + Tooltip Pontual + Mapa Leaflet OSM Escuro + Painel Lateral Unificado + Ranking Instantâneo PostGIS)
 
 const TEL_LAYERS_STORAGE_KEY = 'upyou_telemetry_layers_v2';
 
@@ -14,7 +14,9 @@ let telActiveLayers = {
 
 let currentTelRideIndex = -1;
 let telSelection = { startIdx: null, endIdx: null };
-let telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, origStart: null, origEnd: null, pointerId: null };
+let telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, dragStartX: null, origEdgeX: null, origStart: null, origEnd: null, pointerId: null };
+let telZoom = { startKm: null, endKm: null };
+let telPinchState = { active: false, startDist: 0, startMidX: 0, origStartKm: 0, origEndKm: 0 };
 let telRenderMeta = null;
 let telTouchSelectMode = false;
 let telHoverIdx = null;
@@ -93,9 +95,24 @@ function formatAxisTime(totalSecs) {
   return h > 0 ? `${h}h${String(m).padStart(2, '0')}` : `${m}m`;
 }
 
+function isTelZoomed() {
+  return telZoom.startKm !== null && telZoom.endKm !== null;
+}
+
+function resetTelZoomState() {
+  telZoom = { startKm: null, endKm: null };
+  telPinchState = { active: false, startDist: 0, startMidX: 0, origStartKm: 0, origEndKm: 0 };
+}
+
+window.resetTelemetryZoom = function() {
+  resetTelZoomState();
+  renderTelemetryLayerButtons();
+  drawTelemetryFrame();
+};
+
 function clearTelSelection() {
   telSelection = { startIdx: null, endIdx: null };
-  telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, origStart: null, origEnd: null, pointerId: null };
+  telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, dragStartX: null, origEdgeX: null, origStart: null, origEnd: null, pointerId: null };
   hideInstantRankingBox();
 }
 
@@ -125,6 +142,7 @@ window.openActivityInTelemetry = function(idxOrKey) {
 
   currentTelRideIndex = targetIdx;
   clearTelSelection();
+  resetTelZoomState();
   telHoverIdx = null;
   hideTelemetryTooltip();
 
@@ -162,6 +180,14 @@ function renderTelemetryLayerButtons() {
   const touchBtnBorder = telTouchSelectMode ? '#34d399' : 'rgba(255,255,255,0.14)';
   const touchBtnColor = telTouchSelectMode ? '#34d399' : '#94a3b8';
 
+  const zoomResetHtml = isTelZoomed()
+    ? `
+      <button onclick="resetTelemetryZoom()" style="background: rgba(56, 189, 248, 0.16); color: #38bdf8; border: 1px solid #38bdf8; padding: 5px 11px; border-radius: 20px; font-size: 0.74rem; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;">
+        &#128269; Resetar Zoom
+      </button>
+    `
+    : '';
+
   container.innerHTML = `<span class="pill-label">CAMADAS:</span>` +
     LAYER_META.map(l => {
       const active = Boolean(telActiveLayers[l.key]);
@@ -180,7 +206,7 @@ function renderTelemetryLayerButtons() {
       <button onclick="toggleTelTouchSelectMode()" style="background: ${touchBtnBg}; color: ${touchBtnColor}; border: 1px solid ${touchBtnBorder}; padding: 5px 11px; border-radius: 20px; font-size: 0.74rem; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; margin-left: 6px;">
         &#9986; ${telTouchSelectMode ? 'Seleção Toque: ON' : 'Selecionar (Celular)'}
       </button>
-    `;
+    ` + zoomResetHtml;
 }
 
 window.toggleTelemetryLayer = function(key) {
@@ -223,6 +249,8 @@ window.stepTelRide = function(delta) {
   if (nextIdx === currentTelRideIndex) return;
   currentTelRideIndex = nextIdx;
   clearTelSelection();
+  resetTelZoomState();
+  renderTelemetryLayerButtons();
   telHoverIdx = null;
   hideTelemetryTooltip();
   const slider = document.getElementById('telRideSlider');
@@ -252,7 +280,10 @@ if (!window._telKeyListenerAdded) {
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName) && document.activeElement?.id !== 'telRideSlider') return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); window.stepTelRide(-1); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); window.stepTelRide(1); }
-    else if (e.key === 'Escape' && telSelection.startIdx !== null) { window.clearTelemetrySelection(); }
+    else if (e.key === 'Escape') {
+      if (telSelection.startIdx !== null) window.clearTelemetrySelection();
+      else if (isTelZoomed()) window.resetTelemetryZoom();
+    }
   });
 }
 
@@ -374,10 +405,110 @@ function getCanvasPointerPos(canvas, evt) {
   };
 }
 
+function applyZoomRange(newStartKm, newEndKm, maxKm) {
+  const minSpan = Math.min(maxKm, 0.15);
+  let s = Math.max(0, newStartKm);
+  let e = Math.min(maxKm, newEndKm);
+  if (e - s < minSpan) {
+    const mid = (s + e) / 2;
+    s = Math.max(0, mid - minSpan / 2);
+    e = Math.min(maxKm, s + minSpan);
+  }
+  const wasZoomed = isTelZoomed();
+  if ((e - s) >= maxKm * 0.98) {
+    telZoom = { startKm: null, endKm: null };
+  } else {
+    telZoom = { startKm: s, endKm: e };
+  }
+  if (wasZoomed !== isTelZoomed()) {
+    renderTelemetryLayerButtons();
+  }
+  drawTelemetryFrame();
+}
+
 function attachTelemetryCanvasInteractions(canvas) {
   if (!canvas || canvas._telSelectionBound) return;
   canvas._telSelectionBound = true;
   canvas.style.touchAction = telTouchSelectMode ? 'none' : 'pan-y';
+
+  // Duplo clique reseta o zoom
+  canvas.addEventListener('dblclick', () => {
+    if (isTelZoomed()) window.resetTelemetryZoom();
+  });
+
+  // Zoom no PC com a roda do mouse
+  canvas.addEventListener('wheel', (e) => {
+    if (!telRenderMeta || !telRenderMeta.stream || telRenderMeta.stream.length < 2) return;
+    const { x, y } = getCanvasPointerPos(canvas, e);
+    const { padL, padT, drawW, drawH, maxKm, viewStartKm, viewEndKm } = telRenderMeta;
+    if (x < padL || x > padL + drawW || y < padT || y > padT + drawH) return;
+
+    e.preventDefault();
+    const span = Math.max(0.05, viewEndKm - viewStartKm);
+    const frac = Math.max(0, Math.min(1, (x - padL) / drawW));
+    const cursorKm = viewStartKm + frac * span;
+    const zoomFactor = e.deltaY < 0 ? 0.78 : 1.28;
+    const newSpan = Math.min(maxKm, Math.max(0.15, span * zoomFactor));
+    const newStart = cursorKm - frac * newSpan;
+    const newEnd = newStart + newSpan;
+    applyZoomRange(newStart, newEnd, maxKm);
+  }, { passive: false });
+
+  // Zoom por pinça com 2 dedos no celular
+  canvas.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 2 && telRenderMeta && telRenderMeta.maxKm) {
+      e.preventDefault();
+      telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, dragStartX: null, origEdgeX: null, origStart: null, origEnd: null, pointerId: null };
+      const rect = canvas.getBoundingClientRect();
+      const x1 = e.touches[0].clientX - rect.left;
+      const x2 = e.touches[1].clientX - rect.left;
+      const y1 = e.touches[0].clientY - rect.top;
+      const y2 = e.touches[1].clientY - rect.top;
+      telPinchState = {
+        active: true,
+        startDist: Math.max(10, Math.hypot(x2 - x1, y2 - y1)),
+        startMidX: (x1 + x2) / 2,
+        origStartKm: telRenderMeta.viewStartKm,
+        origEndKm: telRenderMeta.viewEndKm
+      };
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', (e) => {
+    if (telPinchState.active && e.touches.length === 2 && telRenderMeta && telRenderMeta.drawW > 0) {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const x1 = e.touches[0].clientX - rect.left;
+      const x2 = e.touches[1].clientX - rect.left;
+      const y1 = e.touches[0].clientY - rect.top;
+      const y2 = e.touches[1].clientY - rect.top;
+
+      const currDist = Math.max(10, Math.hypot(x2 - x1, y2 - y1));
+      const currMidX = (x1 + x2) / 2;
+      const { padL, drawW, maxKm } = telRenderMeta;
+
+      const origSpan = Math.max(0.15, telPinchState.origEndKm - telPinchState.origStartKm);
+      const scale = telPinchState.startDist / currDist;
+      const newSpan = Math.min(maxKm, Math.max(0.15, origSpan * scale));
+
+      const startMidFrac = Math.max(0, Math.min(1, (telPinchState.startMidX - padL) / drawW));
+      const anchorKm = telPinchState.origStartKm + startMidFrac * origSpan;
+      const currMidFrac = Math.max(0, Math.min(1, (currMidX - padL) / drawW));
+
+      let newStart = anchorKm - currMidFrac * newSpan;
+      let newEnd = newStart + newSpan;
+      if (newStart < 0) { newEnd -= newStart; newStart = 0; }
+      if (newEnd > maxKm) { newStart -= (newEnd - maxKm); newEnd = maxKm; }
+
+      applyZoomRange(newStart, newEnd, maxKm);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', (e) => {
+    if (telPinchState.active && e.touches.length < 2) {
+      telPinchState.active = false;
+    }
+  });
 
   canvas.addEventListener('pointerleave', () => {
     telHoverIdx = null;
@@ -386,6 +517,7 @@ function attachTelemetryCanvasInteractions(canvas) {
   });
 
   canvas.addEventListener('pointerdown', (e) => {
+    if (telPinchState.active) return;
     if (!telRenderMeta || !telRenderMeta.stream || telRenderMeta.stream.length < 2) return;
     if (e.pointerType === 'touch' && !telTouchSelectMode) return;
 
@@ -393,7 +525,7 @@ function attachTelemetryCanvasInteractions(canvas) {
     const { padL, padT, drawW, drawH, xPositions } = telRenderMeta;
     if (x < padL || x > padL + drawW || y < padT || y > padT + drawH) return;
 
-    const hitTol = e.pointerType === 'touch' ? 22 : 9;
+    const hitTol = e.pointerType === 'touch' ? 24 : 9;
 
     try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
 
@@ -402,11 +534,11 @@ function attachTelemetryCanvasInteractions(canvas) {
       const x2 = xPositions[telSelection.endIdx];
 
       if (Math.abs(x - x1) <= hitTol) {
-        telDragState = { mode: 'resize-left', anchorIdx: telSelection.endIdx, pointerId: e.pointerId };
+        telDragState = { mode: 'resize-left', anchorIdx: telSelection.endIdx, dragStartX: x, origEdgeX: x1, pointerId: e.pointerId };
         return;
       }
       if (Math.abs(x - x2) <= hitTol) {
-        telDragState = { mode: 'resize-right', anchorIdx: telSelection.startIdx, pointerId: e.pointerId };
+        telDragState = { mode: 'resize-right', anchorIdx: telSelection.startIdx, dragStartX: x, origEdgeX: x2, pointerId: e.pointerId };
         return;
       }
 
@@ -424,11 +556,12 @@ function attachTelemetryCanvasInteractions(canvas) {
     }
 
     const idx = findNearestStreamIdx(x);
-    telDragState = { mode: 'new', anchorIdx: idx, pointerId: e.pointerId };
+    telDragState = { mode: 'new', anchorIdx: idx, dragStartX: x, origEdgeX: x, pointerId: e.pointerId };
     telSelection = { startIdx: idx, endIdx: idx };
   });
 
   canvas.addEventListener('pointermove', (e) => {
+    if (telPinchState.active) return;
     if (!telRenderMeta || !telRenderMeta.stream || telRenderMeta.stream.length < 2) return;
     const { x, y } = getCanvasPointerPos(canvas, e);
     const { padL, padT, drawW, drawH, xPositions, stream } = telRenderMeta;
@@ -467,7 +600,14 @@ function attachTelemetryCanvasInteractions(canvas) {
 
     if (telDragState.pointerId !== null && e.pointerId !== telDragState.pointerId) return;
 
-    const clampedX = Math.max(padL, Math.min(padL + drawW, x));
+    // Ajuste fino de sensibilidade ao redimensionar bordas de uma seleção existente
+    let effectiveX = x;
+    if (telDragState.mode === 'resize-left' || telDragState.mode === 'resize-right') {
+      const fineFactor = e.pointerType === 'touch' ? 0.35 : 0.45;
+      effectiveX = telDragState.origEdgeX + (x - telDragState.dragStartX) * fineFactor;
+    }
+
+    const clampedX = Math.max(padL, Math.min(padL + drawW, effectiveX));
     const idx = findNearestStreamIdx(clampedX);
     telHoverIdx = idx;
     updateTelemetryPointTooltip(canvas, idx, e.clientX, e.clientY, e.pageX, e.pageY);
@@ -496,7 +636,7 @@ function attachTelemetryCanvasInteractions(canvas) {
 
     const mode = telDragState.mode;
     try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
-    telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, origStart: null, origEnd: null, pointerId: null };
+    telDragState = { mode: null, anchorIdx: null, dragStartIdx: null, dragStartX: null, origEdgeX: null, origStart: null, origEnd: null, pointerId: null };
 
     if (mode === 'new' && telSelection.startIdx === telSelection.endIdx) {
       clearTelSelection();
@@ -930,6 +1070,8 @@ window.initTelemetriaTab = function() {
 window.onTelSliderInput = function(val) {
   currentTelRideIndex = parseInt(val, 10) || 0;
   clearTelSelection();
+  resetTelZoomState();
+  renderTelemetryLayerButtons();
   telHoverIdx = null;
   hideTelemetryTooltip();
   renderTelemetriaChart();
@@ -1000,9 +1142,13 @@ function drawTelemetryFrame() {
   const drawH = h - padT - padB;
 
   const maxKm = Math.max(0.5, stream[stream.length - 1].km || parseFloat(act.metrics?.distKm) || 10);
+  const viewStartKm = (telZoom.startKm !== null && telZoom.startKm >= 0 && telZoom.startKm < maxKm) ? telZoom.startKm : 0;
+  const viewEndKm = (telZoom.endKm !== null && telZoom.endKm > viewStartKm && telZoom.endKm <= maxKm) ? telZoom.endKm : maxKm;
+  const viewSpanKm = Math.max(0.05, viewEndKm - viewStartKm);
+
   const getX = (km, idx) => {
     const xKm = (km !== undefined && km > 0) ? km : (idx / Math.max(1, stream.length - 1)) * maxKm;
-    return padL + (Math.min(maxKm, xKm) / maxKm) * drawW;
+    return padL + ((xKm - viewStartKm) / viewSpanKm) * drawW;
   };
 
   const xPositions = stream.map((pt, idx) => getX(pt.km, idx));
@@ -1013,6 +1159,8 @@ function drawTelemetryFrame() {
   telRenderMeta.drawW = drawW;
   telRenderMeta.drawH = drawH;
   telRenderMeta.maxKm = maxKm;
+  telRenderMeta.viewStartKm = viewStartKm;
+  telRenderMeta.viewEndKm = viewEndKm;
   telRenderMeta.xPositions = xPositions;
 
   let maxPwr = 300;
@@ -1077,10 +1225,12 @@ function drawTelemetryFrame() {
     }
   }
 
-  const kmStep = maxKm <= 15 ? 2 : (maxKm <= 40 ? 5 : (maxKm <= 90 ? 10 : 20));
+  const kmStep = viewSpanKm <= 1 ? 0.2 : (viewSpanKm <= 3 ? 0.5 : (viewSpanKm <= 8 ? 1 : (viewSpanKm <= 15 ? 2 : (viewSpanKm <= 40 ? 5 : (viewSpanKm <= 90 ? 10 : 20)))));
+  const firstTickKm = Math.ceil(viewStartKm / kmStep) * kmStep;
   ctx.textAlign = 'center';
-  for (let k = 0; k <= maxKm; k += kmStep) {
-    const x = padL + (k / maxKm) * drawW;
+  for (let k = firstTickKm; k <= viewEndKm + 0.0001; k += kmStep) {
+    const x = padL + ((k - viewStartKm) / viewSpanKm) * drawW;
+    if (x < padL - 1 || x > padL + drawW + 1) continue;
     ctx.beginPath();
     ctx.moveTo(x, padT);
     ctx.lineTo(x, padT + drawH);
@@ -1089,7 +1239,8 @@ function drawTelemetryFrame() {
 
     ctx.fillStyle = '#94a3b8';
     ctx.font = '10px "JetBrains Mono", monospace';
-    ctx.fillText(`${k} km`, x, padT + drawH + 16);
+    const kmLabel = kmStep < 1 ? k.toFixed(1) : Math.round(k);
+    ctx.fillText(`${kmLabel} km`, x, padT + drawH + 16);
 
     const nearIdx = findNearestStreamIdx(x);
     const pt = stream[nearIdx];
@@ -1098,6 +1249,12 @@ function drawTelemetryFrame() {
     ctx.font = '9px "JetBrains Mono", monospace';
     ctx.fillText(formatAxisTime(elapsedSecs), x, padT + drawH + 30);
   }
+
+  // Área recortada do gráfico para suportar zoom limpo
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(padL, padT, drawW, drawH);
+  ctx.clip();
 
   if (telActiveLayers.alt && !isIndoor && validAltPts > 3 && (maxAlt - minAlt) >= 4) {
     ctx.save();
@@ -1249,6 +1406,8 @@ function drawTelemetryFrame() {
     ctx.stroke();
     ctx.restore();
   }
+
+  ctx.restore(); // Fim do clip da área do gráfico
 
   // Atualiza o mapa Leaflet apenas quando muda a atividade ou a seleção
   if (typeof window.updateTelemetryMap === 'function') window.updateTelemetryMap();

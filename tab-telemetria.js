@@ -158,9 +158,15 @@ window.openActivityInTelemetry = function(idxOrKey) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 };
 
-window.onRankingRowClick = function(activityKey, rowUserId) {
-  if (!activityKey || typeof currentUserId === 'undefined' || String(rowUserId) !== String(currentUserId)) return;
-  window.openActivityInTelemetry(activityKey);
+window.onRankingRowClick = function(activityKey, rowUserId, rowUserName) {
+  if (!activityKey || !rowUserId) return;
+  if (typeof window.openRankingAthleteActivity === 'function') {
+    window.openRankingAthleteActivity(rowUserId, rowUserName, activityKey);
+    return;
+  }
+  if (typeof currentUserId !== 'undefined' && String(rowUserId) === String(currentUserId)) {
+    window.openActivityInTelemetry(activityKey);
+  }
 };
 
 window.toggleTelTouchSelectMode = function() {
@@ -895,6 +901,8 @@ window.runLocalHistoryRouteIndexing = async function() {
 function renderRankingRowHtml(r, displayPos, isMe, isUserExtraRow = false) {
   const safeKey = String(r.activity_key || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const safeUid = String(r.user_id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const displayName = r.user_name || 'Ciclista';
+  const safeName = String(displayName).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const dStr = r.activity_date
     ? new Date(r.activity_date).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: '2-digit' })
     : '--';
@@ -903,9 +911,10 @@ function renderRankingRowHtml(r, displayPos, isMe, isUserExtraRow = false) {
   const rowBg = isUserExtraRow
     ? 'background:rgba(56,189,248,0.08); border-top:1px dashed rgba(56,189,248,0.35);'
     : (isMe ? 'background:rgba(16,185,129,0.1);' : '');
-  const clickAttr = isMe
-    ? `onclick="onRankingRowClick('${safeKey}', '${safeUid}')" style="${rowBg} border-bottom:1px solid rgba(255,255,255,0.05); cursor:pointer;" title="Clique para abrir na Telemetria"`
-    : `style="${rowBg} border-bottom:1px solid rgba(255,255,255,0.05);"`;
+  const tipTitle = isMe
+    ? 'Clique para abrir na Telemetria'
+    : `Clique para abrir a atividade de ${displayName} (ou enviar pedido para seguir)`;
+  const clickAttr = `onclick="onRankingRowClick('${safeKey}', '${safeUid}', '${safeName}')" style="${rowBg} border-bottom:1px solid rgba(255,255,255,0.05); cursor:pointer;" title="${tipTitle.replace(/"/g, '&quot;')}"`;
 
   const posColor = isUserExtraRow ? '#38bdf8' : '#94a3b8';
   const nameColor = isMe ? '#34d399' : '#f1f5f9';
@@ -913,7 +922,7 @@ function renderRankingRowHtml(r, displayPos, isMe, isUserExtraRow = false) {
   return `
     <tr ${clickAttr}>
       <td class="mono" style="padding:6px 8px; color:${posColor}; font-weight:${isUserExtraRow ? '700' : '500'};">#${displayPos}</td>
-      <td style="padding:6px 8px; font-weight:${isMe ? '700' : '500'}; color:${nameColor};">${r.user_name || 'Ciclista'}${isMe ? ' (Você)' : ''}</td>
+      <td style="padding:6px 8px; font-weight:${isMe ? '700' : '500'}; color:${nameColor};">${displayName}${isMe ? ' (Você)' : ''}</td>
       <td class="mono" style="padding:6px 8px; color:#94a3b8; font-size:0.72rem;">${dStr}</td>
       <td class="mono" style="padding:6px 8px; font-weight:700; color:#34d399;">${formatDurationShort(r.elapsed_sec)}</td>
       <td class="mono" style="padding:6px 8px; color:#38bdf8;">${r.avg_speed_kmh ? `${Number(r.avg_speed_kmh).toFixed(1)} km/h` : '--'}</td>

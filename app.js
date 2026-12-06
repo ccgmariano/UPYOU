@@ -948,7 +948,7 @@ function showViewingAthleteBanner(athleteName) {
   banner.style.display = 'flex';
 }
 
-window.viewAthleteProfile = async function(athleteId, athleteName) {
+window.viewAthleteProfile = async function(athleteId, athleteName, targetActivityKey = null) {
   closeAthletesModal();
   if (!athleteId) return;
 
@@ -984,7 +984,12 @@ window.viewAthleteProfile = async function(athleteId, athleteName) {
     if (typeof window.applyGlobalPowerSource === 'function') window.applyGlobalPowerSource();
     processGlobalMetrics();
     renderSummaryTable();
-    updateDynamicCharts();
+
+    if (targetActivityKey && typeof window.openActivityInTelemetry === 'function') {
+      window.openActivityInTelemetry(targetActivityKey);
+    } else {
+      updateDynamicCharts();
+    }
     if (msgEl) msgEl.innerText = '';
   } catch (e) {
     console.warn('Erro ao carregar perfil do atleta:', e);
@@ -992,6 +997,48 @@ window.viewAthleteProfile = async function(athleteId, athleteName) {
       msgEl.style.color = '#ef4444';
       msgEl.innerText = 'Não foi possível carregar os dados deste ciclista.';
     }
+  }
+};
+
+window.openRankingAthleteActivity = async function(athleteId, athleteName, activityKey) {
+  if (!athleteId || !activityKey) return;
+  const targetUid = String(athleteId);
+  const myUid = currentUserId ? String(currentUserId) : '';
+
+  if (targetUid === myUid) {
+    if (window.viewingAthlete) window.exitAthleteViewMode();
+    if (typeof window.openActivityInTelemetry === 'function') {
+      window.openActivityInTelemetry(activityKey);
+    }
+    return;
+  }
+
+  if (window.viewingAthlete && String(window.viewingAthlete.id) === targetUid) {
+    if (typeof window.openActivityInTelemetry === 'function') {
+      window.openActivityInTelemetry(activityKey);
+    }
+    return;
+  }
+
+  await updatePendingFollowsBadge();
+  const rel = (cachedSocialData.following || []).find(f => String(f.target_id) === targetUid);
+  const displayName = athleteName || 'este ciclista';
+
+  if (rel && rel.status === 'accepted') {
+    await window.viewAthleteProfile(targetUid, displayName, activityKey);
+    return;
+  }
+
+  if (rel && rel.status === 'pending') {
+    alert(`Seu pedido para seguir ${displayName} ainda está aguardando aprovação.`);
+    return;
+  }
+
+  const sendReq = confirm(`Para ver a atividade de ${displayName}, você precisa segui-lo primeiro.\n\nDeseja enviar um pedido para seguir ${displayName}?`);
+  if (sendReq) {
+    const ok = await window.requestFollowAthlete(targetUid, displayName);
+    await updatePendingFollowsBadge();
+    if (ok) alert(`Pedido enviado para ${displayName}! Assim que for aceito, clique novamente para abrir a atividade.`);
   }
 };
 

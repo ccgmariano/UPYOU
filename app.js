@@ -1,9 +1,15 @@
-// Núcleo Principal Otimizado (Abertura Instantânea via Cache Local + Sync Contínuo Supabase/Garmin em Segundo Plano)
+// Núcleo Principal Otimizado (Abertura Instantânea via Cache Local + Sync Contínuo Supabase/Garmin em Segundo Plano + Modo Social Atletas)
 let dbActivities = [];
 let currentUserId = null;
 let currentUserName = "";
 let userMaxHr = 187;
 let activeDashboardTabId = "tableTab";
+
+// Estado do Modo Social (Visualização Somente Leitura de outro atleta)
+window.viewingAthlete = null;
+let ownActivitiesBackup = null;
+let ownMaxHrBackup = null;
+let cachedSocialData = { following: [], followers: [], pendingIncoming: [] };
 
 const GOOGLE_CLIENT_ID = "731921508137-alvl8q48tpsvhp02531v1el2naia457g.apps.googleusercontent.com";
 const DB_NAME = "UpYouDB";
@@ -142,6 +148,10 @@ function addDeletedActivityKey(uKey) {
 }
 
 window.deleteActivityByKey = async function(uKey) {
+  if (window.viewingAthlete) {
+    alert('Modo somente leitura: não é possível excluir atividades de outro ciclista.');
+    return;
+  }
   if (typeof dbActivities === 'undefined' || !uKey) return;
   const idx = dbActivities.findIndex(a => window.getActivityUniqueKey(a) === uKey);
   if (idx === -1) return;
@@ -216,6 +226,7 @@ function loadUserPreferences() {
 }
 
 window.updateUserMaxHr = function(val) {
+  if (window.viewingAthlete) return;
   const parsed = parseInt(val, 10);
   if (parsed >= 120 && parsed <= 230) {
     userMaxHr = parsed;
@@ -282,14 +293,14 @@ function collectUserProfileSettings() {
 }
 
 window.syncUserProfileToCloud = async function() {
-  if (_isApplyingCloudProfile || !currentUserId || typeof window.saveUserProfileToSupabase !== 'function') return;
+  if (window.viewingAthlete || _isApplyingCloudProfile || !currentUserId || typeof window.saveUserProfileToSupabase !== 'function') return;
   const settings = collectUserProfileSettings();
   await window.saveUserProfileToSupabase(settings);
 };
 
 async function syncUserProfileFromCloud() {
   if (!currentUserId || typeof window.fetchUserProfileFromSupabase !== 'function') return;
-  const cloudRow = await window.fetchUserProfileFromSupabase();
+  const cloudRow = await window.fetchUserProfileFromSupabase(currentUserId);
 
   if (!cloudRow || !cloudRow.settings || Object.keys(cloudRow.settings).length === 0) {
     await window.syncUserProfileToCloud();
@@ -330,6 +341,11 @@ async function syncUserProfileFromCloud() {
   } finally {
     _isApplyingCloudProfile = false;
   }
+
+  // Garante que display_name fique salvo para que outros ciclistas possam encontrar você na busca
+  if (!cloudRow.display_name && currentUserName) {
+    await window.syncUserProfileToCloud();
+  }
 }
 
 window.addEventListener('DOMContentLoaded', () => {
@@ -340,6 +356,8 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 
 function logout() {
+  window.viewingAthlete = null;
+  ownActivitiesBackup = null;
   currentUserId = null;
   dbActivities = [];
   localStorage.removeItem('upyou_user');
@@ -410,6 +428,7 @@ function initDB() {
 }
 
 async function saveToDB(activities, syncCloud = true) {
+  if (window.viewingAthlete) return;
   if (!currentUserId) return;
   try {
     const db = await initDB();
@@ -462,50 +481,55 @@ async function loadFromDB() {
 window.loadTelemetryForActivityOnDemand = async function(act) {
   if (!act || (Array.isArray(act.telemetry15s) && act.telemetry15s.length > 0)) return act?.telemetry15s || [];
   const uKey = typeof window.getActivityUniqueKey === 'function' ? window.getActivityUniqueKey(act) : String(act.garminId || act.file);
+  const ownerId = window.viewingAthlete ? String(window.viewingAthlete.id) : String(currentUserId);
 
   const ensureMiniRoutePersisted = (stream) => {
     if (!Array.isArray(act.miniRoute) && Array.isArray(stream) && stream.length > 1 && typeof window.buildMiniRouteFromTelemetry === 'function') {
       act.miniRoute = window.buildMiniRouteFromTelemetry(stream, 36);
-      saveToDB(dbActivities, false).catch(() => {});
+      if (!window.viewingAthlete) saveToDB(dbActivities, false).catch(() => {});
     }
   };
 
-  // 1. Checa o IndexedDB local primeiro (zero Egress)
+  // 1. Checa o IndexedDB local primeiro (apenas para o próprio usuário)
   let localStream = null;
-  try {
-    const db = await initDB();
-    const tx = db.transaction(TELEMETRY_STORE, "readonly");
-    const store = tx.objectStore(TELEMETRY_STORE);
-    localStream = await new Promise(resolve => {
-      const req = store.get(`${currentUserId}_${uKey}`);
-      req.onsuccess = () => resolve(req.result && Array.isArray(req.result.stream) ? req.result.stream : null);
-      req.onerror = () => resolve(null);
-    });
-    if (localStream && localStream.length > 0) {
-      const needsGpsRefresh = (act.telemetryVersion || 0) >= CURRENT_TELEMETRY_VERSION &&
-        !act.estMetrics?.isIndoorTrainer &&
-        !localStream[0]?.indoor &&
-        !localStream.some(p => typeof p.lat === 'number' && Math.abs(p.lat) > 0.01);
+  if (!window.viewingAthlete) {
+    try {
+      const db = await initDB();
+      const tx = db.transaction(TELEMETRY_STORE, "readonly");
+      const store = tx.objectStore(TELEMETRY_STORE);
+      localStream = await new Promise(resolve => {
+        const req = store.get(`${ownerId}_${uKey}`);
+        req.onsuccess = () => resolve(req.result && Array.isArray(req.result.stream) ? req.result.stream : null);
+        req.onerror = () => resolve(null);
+      });
+      if (localStream && localStream.length > 0) {
+        const needsGpsRefresh = (act.telemetryVersion || 0) >= CURRENT_TELEMETRY_VERSION &&
+          !act.estMetrics?.isIndoorTrainer &&
+          !localStream[0]?.indoor &&
+          !localStream.some(p => typeof p.lat === 'number' && Math.abs(p.lat) > 0.01);
 
-      if (!needsGpsRefresh) {
-        act.telemetry15s = localStream;
-        ensureMiniRoutePersisted(localStream);
-        return act.telemetry15s;
+        if (!needsGpsRefresh) {
+          act.telemetry15s = localStream;
+          ensureMiniRoutePersisted(localStream);
+          return act.telemetry15s;
+        }
       }
-    }
-  } catch (e) {}
+    } catch (e) {}
+  }
 
-  // 2. Baixa do R2 / Supabase Storage se não existir localmente ou se o cache local for anterior ao GPS
+  // 2. Baixa do R2 / Supabase Storage
   if (typeof window.downloadTelemetryStreamFromSupabase === 'function') {
-    const cloudStream = await window.downloadTelemetryStreamFromSupabase(uKey);
+    const cloudStream = await window.downloadTelemetryStreamFromSupabase(uKey, ownerId);
     if (Array.isArray(cloudStream) && cloudStream.length > 0) {
       act.telemetry15s = cloudStream;
       act.hasSavedTelemetry = true;
-      try {
-        const db = await initDB();
-        const tx = db.transaction(TELEMETRY_STORE, "readwrite");
-        tx.objectStore(TELEMETRY_STORE).put({ id: `${currentUserId}_${uKey}`, stream: cloudStream });
-      } catch (e) {}
+      if (!window.viewingAthlete) {
+        try {
+          const db = await initDB();
+          const tx = db.transaction(TELEMETRY_STORE, "readwrite");
+          tx.objectStore(TELEMETRY_STORE).put({ id: `${ownerId}_${uKey}`, stream: cloudStream });
+        } catch (e) {}
+      }
       ensureMiniRoutePersisted(cloudStream);
       return act.telemetry15s;
     }
@@ -521,6 +545,10 @@ window.loadTelemetryForActivityOnDemand = async function(act) {
 };
 
 async function clearLocalDatabase() {
+  if (window.viewingAthlete) {
+    alert('Volte para o seu perfil antes de limpar o cache local.');
+    return;
+  }
   if (confirm("Tem a certeza que deseja limpar o cache local deste navegador? Seus dados permanecem salvos na nuvem Supabase.")) {
     try {
       const db = await initDB();
@@ -534,7 +562,7 @@ async function clearLocalDatabase() {
 }
 
 async function syncWithSupabaseCloud() {
-  if (!currentUserId || typeof window.fetchActivitiesFromSupabase !== 'function') return;
+  if (window.viewingAthlete || !currentUserId || typeof window.fetchActivitiesFromSupabase !== 'function') return;
   const msgEl = document.getElementById('statusMsg');
   const syncKey = `upyou_last_sync_${currentUserId}`;
   const lastSync = dbActivities.length > 0 ? localStorage.getItem(syncKey) : null;
@@ -548,6 +576,7 @@ async function syncWithSupabaseCloud() {
   dbActivities.forEach(a => mergedMap.set(getKey(a), a));
 
   const applyProgressiveUpdate = () => {
+    if (window.viewingAthlete) return;
     dbActivities = Array.from(mergedMap.values());
     dbActivities.forEach(a => { a.dateObj = new Date(a.dateObj); });
     if (typeof window.applyGlobalPowerSource === 'function') window.applyGlobalPowerSource();
@@ -567,6 +596,7 @@ async function syncWithSupabaseCloud() {
     const result = await window.fetchActivitiesFromSupabase({
       sinceIso: lastSync,
       pageSize: 50,
+      targetUserId: currentUserId,
       onBatch: (batchActs) => {
         let changed = false;
         batchActs.forEach(a => {
@@ -580,7 +610,7 @@ async function syncWithSupabaseCloud() {
       }
     });
 
-    if (result.activities.length > 0) {
+    if (result.activities.length > 0 && !window.viewingAthlete) {
       saveToDB(dbActivities, false).catch(() => {});
     }
     if (result.maxUpdatedAt) {
@@ -627,6 +657,7 @@ async function initializeAppForUser() {
   await syncWithSupabaseCloud();
   await checkGarminConnectionStatus();
   await syncWithGarminCloud();
+  updatePendingFollowsBadge();
 
   if (loadingEl) loadingEl.style.display = 'none';
   if (dbActivities.length > 0) {
@@ -635,7 +666,7 @@ async function initializeAppForUser() {
 }
 
 async function syncWithGarminCloud() {
-  if (!currentUserId) return;
+  if (window.viewingAthlete || !currentUserId) return;
   const msgEl = document.getElementById('statusMsg');
 
   try {
@@ -695,14 +726,14 @@ async function syncWithGarminCloud() {
       msgEl.innerText = `${newCount} nova(s) e ${updatedCount} atividade(s) sincronizada(s) com a nuvem!`;
     }
 
-    if (touchedActs.length > 0) {
+    if (touchedActs.length > 0 && !window.viewingAthlete) {
       await saveToDB(dbActivities, false).catch(() => {});
       if (typeof window.upsertActivitiesToSupabase === 'function') {
         await window.upsertActivitiesToSupabase(touchedActs).catch(() => {});
       }
     }
 
-    if (dbActivities.length > 0) {
+    if (dbActivities.length > 0 && !window.viewingAthlete) {
       if (typeof window.applyGlobalPowerSource === 'function') window.applyGlobalPowerSource();
       document.getElementById('summaryArea').style.display = 'block';
       processGlobalMetrics();
@@ -718,6 +749,271 @@ async function syncWithGarminCloud() {
     }
   }, 4000);
 }
+
+// --- MÓDULO SOCIAL: BUSCA, SEGUIDORES E MODO VISUALIZAR ATLETA ---
+async function updatePendingFollowsBadge() {
+  if (!currentUserId || typeof window.fetchMyFollowsFromSupabase !== 'function') return;
+  cachedSocialData = await window.fetchMyFollowsFromSupabase();
+  const count = cachedSocialData.pendingIncoming.length;
+  const badge = document.getElementById('socialPendingBadge');
+  if (badge) {
+    if (count > 0) {
+      badge.innerText = String(count);
+      badge.style.display = 'inline-flex';
+    } else {
+      badge.style.display = 'none';
+    }
+  }
+}
+
+function ensureAthletesModal() {
+  if (document.getElementById('athletesSocialModal')) return;
+  const modal = document.createElement('div');
+  modal.id = 'athletesSocialModal';
+  modal.style.cssText = 'display:none; position:fixed; inset:0; background:rgba(2,6,23,0.84); z-index:10050; align-items:center; justify-content:center; padding:16px;';
+  modal.innerHTML = `
+    <div style="background:#0a0e17; border:1px solid rgba(56,189,248,0.35); border-radius:12px; max-width:560px; width:100%; max-height:86vh; overflow-y:auto; padding:18px; color:#f1f5f9; font-family:Inter, sans-serif;">
+      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.08); padding-bottom:10px; margin-bottom:14px;">
+        <h3 style="margin:0; font-size:1rem; color:#38bdf8;">&#128101; Ciclistas &amp; Seguidores</h3>
+        <button type="button" onclick="closeAthletesModal()" style="background:transparent; border:none; color:#94a3b8; font-size:1.25rem; cursor:pointer;">&#10005;</button>
+      </div>
+
+      <div style="display:flex; gap:8px; margin-bottom:14px;">
+        <input type="text" id="athleteSearchInput" placeholder="Buscar ciclista pelo nome..." onkeydown="if(event.key==='Enter') searchAthletesUI()" style="flex:1; background:#0f1522; border:1px solid rgba(255,255,255,0.14); color:#f1f5f9; border-radius:6px; padding:8px 10px; font-size:0.84rem; outline:none;">
+        <button type="button" onclick="searchAthletesUI()" class="btn-cockpit primary" style="padding:8px 14px;">Buscar</button>
+      </div>
+
+      <div id="athleteSearchResults" style="margin-bottom:16px;"></div>
+      <div id="athletePendingSection" style="margin-bottom:16px;"></div>
+      <div id="athleteFollowingSection" style="margin-bottom:14px;"></div>
+      <div id="athleteFollowersSection"></div>
+    </div>
+  `;
+  document.body.appendChild(modal);
+}
+
+window.openAthletesModal = async function() {
+  ensureAthletesModal();
+  document.getElementById('athletesSocialModal').style.display = 'flex';
+  const searchRes = document.getElementById('athleteSearchResults');
+  if (searchRes) searchRes.innerHTML = '';
+  const inp = document.getElementById('athleteSearchInput');
+  if (inp) inp.value = '';
+  await refreshSocialModalLists();
+};
+
+window.closeAthletesModal = function() {
+  const modal = document.getElementById('athletesSocialModal');
+  if (modal) modal.style.display = 'none';
+};
+
+async function refreshSocialModalLists() {
+  await updatePendingFollowsBadge();
+  const { following, followers, pendingIncoming } = cachedSocialData;
+
+  const pendEl = document.getElementById('athletePendingSection');
+  if (pendEl) {
+    if (pendingIncoming.length === 0) {
+      pendEl.innerHTML = '';
+    } else {
+      pendEl.innerHTML = `
+        <div style="font-size:0.72rem; color:#eab308; font-weight:700; margin-bottom:6px; letter-spacing:0.04em;">PEDIDOS RECEBIDOS (${pendingIncoming.length})</div>
+        ${pendingIncoming.map(r => `
+          <div style="display:flex; justify-content:space-between; align-items:center; background:#0f1522; border:1px solid rgba(234,179,8,0.28); border-radius:7px; padding:8px 10px; margin-bottom:6px;">
+            <span style="font-size:0.84rem; font-weight:600;">${r.follower_name || 'Ciclista'}</span>
+            <div style="display:flex; gap:6px;">
+              <button type="button" onclick="respondFollowUI(${r.id}, 'accepted')" style="background:#10b981; color:#020617; border:none; border-radius:5px; padding:4px 10px; font-size:0.74rem; font-weight:700; cursor:pointer;">Aceitar</button>
+              <button type="button" onclick="respondFollowUI(${r.id}, 'rejected')" style="background:#1e293b; color:#ef4444; border:1px solid rgba(239,68,68,0.35); border-radius:5px; padding:4px 10px; font-size:0.74rem; font-weight:700; cursor:pointer;">Recusar</button>
+            </div>
+          </div>
+        `).join('')}
+      `;
+    }
+  }
+
+  const folEl = document.getElementById('athleteFollowingSection');
+  if (folEl) {
+    const activeFollowing = following.filter(r => r.status === 'accepted' || r.status === 'pending');
+    folEl.innerHTML = `
+      <div style="font-size:0.72rem; color:#34d399; font-weight:700; margin-bottom:6px; letter-spacing:0.04em;">SEGUINDO (${activeFollowing.length})</div>
+      ${activeFollowing.length === 0
+        ? '<div style="font-size:0.78rem; color:#64748b;">Você ainda não segue nenhum ciclista. Use a busca acima.</div>'
+        : activeFollowing.map(r => {
+            const safeName = String(r.target_name || 'Ciclista').replace(/'/g, "\\'");
+            const safeId = String(r.target_id).replace(/'/g, "\\'");
+            const isAccepted = r.status === 'accepted';
+            return `
+              <div style="display:flex; justify-content:space-between; align-items:center; background:#0f1522; border:1px solid rgba(255,255,255,0.08); border-radius:7px; padding:8px 10px; margin-bottom:6px;">
+                <div>
+                  <span style="font-size:0.84rem; font-weight:600;">${r.target_name || 'Ciclista'}</span>
+                  <span style="font-size:0.68rem; color:${isAccepted ? '#34d399' : '#eab308'}; margin-left:6px;">${isAccepted ? '● Aceito' : '● Pendente'}</span>
+                </div>
+                <div style="display:flex; gap:6px;">
+                  ${isAccepted ? `<button type="button" onclick="viewAthleteProfile('${safeId}', '${safeName}')" style="background:#38bdf8; color:#020617; border:none; border-radius:5px; padding:4px 10px; font-size:0.74rem; font-weight:700; cursor:pointer;">Ver Dados</button>` : ''}
+                  <button type="button" onclick="removeFollowUI(${r.id})" style="background:transparent; color:#94a3b8; border:1px solid rgba(255,255,255,0.14); border-radius:5px; padding:4px 8px; font-size:0.72rem; cursor:pointer;">${isAccepted ? 'Deixar de seguir' : 'Cancelar'}</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+    `;
+  }
+
+  const fwersEl = document.getElementById('athleteFollowersSection');
+  if (fwersEl) {
+    fwersEl.innerHTML = `
+      <div style="font-size:0.72rem; color:#94a3b8; font-weight:700; margin-bottom:6px; letter-spacing:0.04em;">SEUS SEGUIDORES (${followers.length})</div>
+      ${followers.length === 0
+        ? '<div style="font-size:0.78rem; color:#64748b;">Nenhum seguidor aceito ainda.</div>'
+        : followers.map(r => `
+            <div style="display:flex; justify-content:space-between; align-items:center; background:#0f1522; border:1px solid rgba(255,255,255,0.06); border-radius:7px; padding:7px 10px; margin-bottom:6px;">
+              <span style="font-size:0.82rem;">${r.follower_name || 'Ciclista'}</span>
+              <button type="button" onclick="removeFollowUI(${r.id})" style="background:transparent; color:#ef4444; border:1px solid rgba(239,68,68,0.3); border-radius:5px; padding:3px 8px; font-size:0.7rem; cursor:pointer;">Remover</button>
+            </div>
+          `).join('')}
+    `;
+  }
+}
+
+window.searchAthletesUI = async function() {
+  const inp = document.getElementById('athleteSearchInput');
+  const box = document.getElementById('athleteSearchResults');
+  if (!inp || !box) return;
+  const q = inp.value.trim();
+  if (q.length < 2) {
+    box.innerHTML = '<div style="font-size:0.76rem; color:#94a3b8;">Digite pelo menos 2 letras para buscar.</div>';
+    return;
+  }
+  box.innerHTML = '<div style="font-size:0.76rem; color:#38bdf8;">Buscando...</div>';
+  const rows = await window.searchAthletesInSupabase(q);
+  if (!rows.length) {
+    box.innerHTML = '<div style="font-size:0.76rem; color:#64748b;">Nenhum ciclista encontrado com esse nome.</div>';
+    return;
+  }
+
+  const followingMap = new Map();
+  cachedSocialData.following.forEach(f => followingMap.set(String(f.target_id), f));
+
+  box.innerHTML = `
+    <div style="font-size:0.72rem; color:#38bdf8; font-weight:700; margin-bottom:6px;">RESULTADOS DA BUSCA</div>
+    ${rows.map(u => {
+      const existing = followingMap.get(String(u.google_id));
+      const safeId = String(u.google_id).replace(/'/g, "\\'");
+      const safeName = String(u.display_name || 'Ciclista').replace(/'/g, "\\'");
+      let actionHtml = `<button type="button" onclick="sendFollowRequestUI('${safeId}', '${safeName}')" style="background:#10b981; color:#020617; border:none; border-radius:5px; padding:4px 10px; font-size:0.74rem; font-weight:700; cursor:pointer;">+ Seguir</button>`;
+      if (existing && existing.status === 'accepted') {
+        actionHtml = `<button type="button" onclick="viewAthleteProfile('${safeId}', '${safeName}')" style="background:#38bdf8; color:#020617; border:none; border-radius:5px; padding:4px 10px; font-size:0.74rem; font-weight:700; cursor:pointer;">Ver Dados</button>`;
+      } else if (existing && existing.status === 'pending') {
+        actionHtml = `<span style="font-size:0.72rem; color:#eab308; font-weight:600;">Pedido enviado</span>`;
+      }
+      return `
+        <div style="display:flex; justify-content:space-between; align-items:center; background:#0f1522; border:1px solid rgba(56,189,248,0.2); border-radius:7px; padding:8px 10px; margin-bottom:6px;">
+          <span style="font-size:0.84rem; font-weight:600;">${u.display_name || 'Ciclista'}</span>
+          ${actionHtml}
+        </div>
+      `;
+    }).join('')}
+  `;
+};
+
+window.sendFollowRequestUI = async function(targetId, targetName) {
+  await window.requestFollowAthlete(targetId, targetName);
+  await refreshSocialModalLists();
+  await window.searchAthletesUI();
+};
+
+window.respondFollowUI = async function(followId, status) {
+  await window.respondFollowRequest(followId, status);
+  await refreshSocialModalLists();
+};
+
+window.removeFollowUI = async function(followId) {
+  await window.unfollowOrRemoveFollow(followId);
+  await refreshSocialModalLists();
+};
+
+function showViewingAthleteBanner(athleteName) {
+  let banner = document.getElementById('viewingAthleteBanner');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'viewingAthleteBanner';
+    banner.style.cssText = 'position:sticky; top:0; left:0; width:100%; background:#0ea5e9; color:#020617; text-align:center; padding:8px 14px; z-index:9500; font-weight:700; display:flex; justify-content:center; align-items:center; gap:14px; font-family:Inter, sans-serif; font-size:0.84rem; box-shadow:0 4px 12px rgba(0,0,0,0.4);';
+    const mainApp = document.getElementById('mainApp');
+    if (mainApp) mainApp.insertBefore(banner, mainApp.firstChild);
+    else document.body.insertBefore(banner, document.body.firstChild);
+  }
+  banner.innerHTML = `
+    <span>&#128065; Visualizando dados de <strong>${athleteName}</strong> (Somente Leitura)</span>
+    <button type="button" onclick="exitAthleteViewMode()" style="background:#020617; color:#38bdf8; border:none; padding:5px 12px; border-radius:6px; cursor:pointer; font-weight:700; font-size:0.78rem;">&larr; Voltar para meu perfil</button>
+  `;
+  banner.style.display = 'flex';
+}
+
+window.viewAthleteProfile = async function(athleteId, athleteName) {
+  closeAthletesModal();
+  if (!athleteId) return;
+
+  if (!window.viewingAthlete) {
+    ownActivitiesBackup = dbActivities.slice();
+    ownMaxHrBackup = userMaxHr;
+  }
+
+  window.viewingAthlete = { id: String(athleteId), name: athleteName || 'Ciclista' };
+  showViewingAthleteBanner(window.viewingAthlete.name);
+
+  const msgEl = document.getElementById('statusMsg');
+  if (msgEl) {
+    msgEl.style.color = '#38bdf8';
+    msgEl.innerText = `Carregando atividades de ${window.viewingAthlete.name}...`;
+  }
+
+  try {
+    const profileRow = await window.fetchUserProfileFromSupabase(athleteId);
+    if (profileRow && profileRow.settings && profileRow.settings.maxHr) {
+      userMaxHr = parseInt(profileRow.settings.maxHr, 10) || 187;
+    }
+
+    const res = await window.fetchActivitiesFromSupabase({
+      sinceIso: null,
+      pageSize: 50,
+      targetUserId: athleteId
+    });
+
+    dbActivities = Array.isArray(res.activities) ? res.activities : [];
+    dbActivities.forEach(a => { a.dateObj = new Date(a.dateObj); });
+
+    if (typeof window.applyGlobalPowerSource === 'function') window.applyGlobalPowerSource();
+    processGlobalMetrics();
+    renderSummaryTable();
+    updateDynamicCharts();
+    if (msgEl) msgEl.innerText = '';
+  } catch (e) {
+    console.warn('Erro ao carregar perfil do atleta:', e);
+    if (msgEl) {
+      msgEl.style.color = '#ef4444';
+      msgEl.innerText = 'Não foi possível carregar os dados deste ciclista.';
+    }
+  }
+};
+
+window.exitAthleteViewMode = function() {
+  window.viewingAthlete = null;
+  const banner = document.getElementById('viewingAthleteBanner');
+  if (banner) banner.style.display = 'none';
+
+  if (ownActivitiesBackup) {
+    dbActivities = ownActivitiesBackup;
+    ownActivitiesBackup = null;
+  }
+  if (ownMaxHrBackup) {
+    userMaxHr = ownMaxHrBackup;
+    ownMaxHrBackup = null;
+  }
+
+  if (typeof window.applyGlobalPowerSource === 'function') window.applyGlobalPowerSource();
+  processGlobalMetrics();
+  renderSummaryTable();
+  updateDynamicCharts();
+};
 
 async function buildDualMetricsFromRecords(records, dateObj) {
   if (!records || records.length === 0) return { realMetrics: null, estMetrics: null, telemetry15s: [], miniRoute: [] };
@@ -1039,6 +1335,12 @@ function formatSingleActivityName(rawFileName) {
 }
 
 document.getElementById('zipInput').addEventListener('change', async (event) => {
+  if (window.viewingAthlete) {
+    alert('Volte para o seu perfil antes de importar atividades.');
+    event.target.value = '';
+    return;
+  }
+
   const file = event.target.files[0];
   if (!file) return;
 
@@ -1134,7 +1436,6 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
         });
 
         if (csvEntry) {
-          // --- ZIP DE HISTÓRICO COMPLETO DO STRAVA ---
           const csvText = await csvEntry.async("string");
           const lines = csvText.split('\n');
           let queue = [];
@@ -1182,7 +1483,6 @@ document.getElementById('zipInput').addEventListener('change', async (event) => 
             if (i % 5 === 0) await new Promise(r => setTimeout(r, 1));
           }
         } else {
-          // --- ZIP DE ATIVIDADE(S) AVULSA(S) (ex.: Exportar arquivo do Garmin Connect) ---
           const activityEntries = [];
           zip.forEach((path, entry) => {
             if (entry.dir) return;

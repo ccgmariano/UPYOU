@@ -1,10 +1,11 @@
-// Módulo de sincronização em nuvem do UpYou via Supabase (PostgreSQL + PostGIS) + Cloudflare R2 (Telemetria)
+// Módulo de sincronização em nuvem do UpYou via Supabase (PostgreSQL + PostGIS) + Cloudflare R2 (Telemetria) + Rede Social (Seguidores)
 const SUPABASE_URL = "https://aigyyfjaclbsofqfbzhy.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_K0x2DfxGmWNObCkGODdtDw_MNLd2GKI";
 const SUPABASE_ACTIVITIES_TABLE = "upyou_activities";
 const SUPABASE_TELEMETRY_BUCKET = "telemetry-streams";
 const SUPABASE_PROFILES_TABLE = "upyou_profiles";
 const SUPABASE_ROUTE_INDEX_TABLE = "upyou_route_index";
+const SUPABASE_FOLLOWS_TABLE = "upyou_follows";
 
 // Cloudflare R2 (Leitura pública zero-egress + Worker para upload/delete)
 const R2_PUBLIC_URL = "https://pub-b4543846b9ef4bef8aa055be8b573346.r2.dev";
@@ -17,6 +18,12 @@ function getSupabaseHeaders(extra = {}) {
     "Content-Type": "application/json",
     ...extra
   };
+}
+
+function getEffectiveReadUserId(overrideId = null) {
+  if (overrideId) return String(overrideId);
+  if (window.viewingAthlete && window.viewingAthlete.id) return String(window.viewingAthlete.id);
+  return currentUserId ? String(currentUserId) : null;
 }
 
 function getTelemetryStoragePath(googleId, activityKey) {
@@ -103,6 +110,7 @@ function getCurrentUserDemographics() {
 }
 
 window.upsertRouteIndexToSupabase = async function(act, stream, actKeyOverride = null) {
+  if (window.viewingAthlete) return false;
   if (!currentUserId || !act || !Array.isArray(stream) || stream.length < 2) return false;
   if (act.estMetrics?.isIndoorTrainer || stream[0]?.indoor) return false;
 
@@ -191,6 +199,7 @@ window.fetchInstantRankingFromSupabase = async function(params = {}) {
 };
 
 window.indexLocalRoutesToSupabase = async function(onProgress = null) {
+  if (window.viewingAthlete) return 0;
   if (!currentUserId || typeof initDB !== "function" || typeof dbActivities === "undefined") return 0;
 
   const db = await initDB();
@@ -230,6 +239,7 @@ window.indexLocalRoutesToSupabase = async function(onProgress = null) {
 
 // Envia o JSON de telemetria para o Cloudflare R2 via Worker
 window.uploadTelemetryStreamToSupabase = async function(activityKey, stream) {
+  if (window.viewingAthlete) return false;
   if (!currentUserId || !activityKey || !Array.isArray(stream) || stream.length === 0) return false;
   try {
     const path = getTelemetryStoragePath(currentUserId, activityKey);
@@ -249,9 +259,10 @@ window.uploadTelemetryStreamToSupabase = async function(activityKey, stream) {
 };
 
 // Baixa o JSON de telemetria primeiro do Cloudflare R2; se ainda não estiver lá, busca no Supabase e migra para o R2
-window.downloadTelemetryStreamFromSupabase = async function(activityKey) {
-  if (!currentUserId || !activityKey) return null;
-  const path = getTelemetryStoragePath(currentUserId, activityKey);
+window.downloadTelemetryStreamFromSupabase = async function(activityKey, targetUserId = null) {
+  const uid = getEffectiveReadUserId(targetUserId);
+  if (!uid || !activityKey) return null;
+  const path = getTelemetryStoragePath(uid, activityKey);
 
   // 1. Tenta ler do Cloudflare R2 (zero egress)
   try {
@@ -264,7 +275,7 @@ window.downloadTelemetryStreamFromSupabase = async function(activityKey) {
     console.warn("Falha ao ler telemetria do Cloudflare R2:", e);
   }
 
-  // 2. Fallback: se a atividade ainda estiver só no Supabase Storage antigo, baixa de lá e copia para o R2
+  // 2. Fallback: se a atividade ainda estiver só no Supabase Storage antigo, baixa de lá e copia para o R2 (apenas se for o próprio usuário)
   try {
     const supaUrl = `${SUPABASE_URL}/storage/v1/object/${SUPABASE_TELEMETRY_BUCKET}/${path}`;
     const res = await fetch(supaUrl, {
@@ -277,7 +288,9 @@ window.downloadTelemetryStreamFromSupabase = async function(activityKey) {
     if (!res.ok) return null;
     const data = await res.json();
     if (Array.isArray(data)) {
-      window.uploadTelemetryStreamToSupabase(activityKey, data).catch(() => {});
+      if (!window.viewingAthlete && uid === String(currentUserId)) {
+        window.uploadTelemetryStreamToSupabase(activityKey, data).catch(() => {});
+      }
       return data;
     }
     return null;
@@ -288,8 +301,10 @@ window.downloadTelemetryStreamFromSupabase = async function(activityKey) {
 };
 
 window.fetchActivitiesFromSupabase = async function(options = {}) {
-  if (!currentUserId) return { activities: [], maxUpdatedAt: null };
-  const { sinceIso = null, onBatch = null, pageSize = 50 } = options;
+  const { sinceIso = null, onBatch = null, pageSize = 50, targetUserId = null } = options;
+  const uid = getEffectiveReadUserId(targetUserId);
+  if (!uid) return { activities: [], maxUpdatedAt: null };
+
   let from = 0;
   let allActs = [];
   let maxUpdatedAt = sinceIso || null;
@@ -300,11 +315,11 @@ window.fetchActivitiesFromSupabase = async function(options = {}) {
       msgEl.style.color = "#38bdf8";
       msgEl.innerText = sinceIso
         ? `Verificando novidades na nuvem...`
-        : `Baixando histórico em segundo plano: ${allActs.length} atividades...`;
+        : `Baixando histórico: ${allActs.length} atividades...`;
     }
 
     const sinceFilter = sinceIso ? `&updated_at=gt.${encodeURIComponent(sinceIso)}` : "";
-    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_ACTIVITIES_TABLE}?google_id=eq.${encodeURIComponent(String(currentUserId))}${sinceFilter}&order=date_obj.desc&select=activity_key,date_obj,source,has_telemetry,payload,updated_at`;
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_ACTIVITIES_TABLE}?google_id=eq.${encodeURIComponent(uid)}${sinceFilter}&order=date_obj.desc&select=activity_key,date_obj,source,has_telemetry,payload,updated_at`;
     const res = await fetch(url, {
       method: "GET",
       headers: getSupabaseHeaders({
@@ -341,6 +356,7 @@ window.fetchActivitiesFromSupabase = async function(options = {}) {
 };
 
 window.upsertActivitiesToSupabase = async function(activities, onProgress = null) {
+  if (window.viewingAthlete) return;
   if (!currentUserId || !Array.isArray(activities) || activities.length === 0) return;
 
   const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_ACTIVITIES_TABLE}?on_conflict=google_id,activity_key`;
@@ -405,6 +421,7 @@ window.upsertActivitiesToSupabase = async function(activities, onProgress = null
 };
 
 window.deleteActivityFromSupabase = async function(activityKey) {
+  if (window.viewingAthlete) return;
   if (!currentUserId || !activityKey) return;
   const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_ACTIVITIES_TABLE}?google_id=eq.${encodeURIComponent(String(currentUserId))}&activity_key=eq.${encodeURIComponent(String(activityKey))}`;
   await fetch(url, {
@@ -420,12 +437,10 @@ window.deleteActivityFromSupabase = async function(activityKey) {
 
   const path = getTelemetryStoragePath(currentUserId, activityKey);
 
-  // Remove do Cloudflare R2
   await fetch(`${R2_WORKER_URL}/${path}`, {
     method: "DELETE"
   }).catch(() => {});
 
-  // Remove também do Supabase Storage legado (se existir)
   await fetch(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_TELEMETRY_BUCKET}/${path}`, {
     method: "DELETE",
     headers: {
@@ -436,6 +451,7 @@ window.deleteActivityFromSupabase = async function(activityKey) {
 };
 
 window.syncLocalTelemetryToSupabase = async function(onProgress = null) {
+  if (window.viewingAthlete) return 0;
   if (!currentUserId || typeof initDB !== "function") return 0;
   const db = await initDB();
   const tx = db.transaction(TELEMETRY_STORE, "readonly");
@@ -461,10 +477,11 @@ window.syncLocalTelemetryToSupabase = async function(onProgress = null) {
   return uploaded;
 };
 
-window.fetchUserProfileFromSupabase = async function() {
-  if (!currentUserId) return null;
+window.fetchUserProfileFromSupabase = async function(targetUserId = null) {
+  const uid = getEffectiveReadUserId(targetUserId);
+  if (!uid) return null;
   try {
-    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_PROFILES_TABLE}?google_id=eq.${encodeURIComponent(String(currentUserId))}&select=settings,updated_at`;
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_PROFILES_TABLE}?google_id=eq.${encodeURIComponent(uid)}&select=google_id,display_name,settings,updated_at`;
     const res = await fetch(url, {
       method: "GET",
       headers: getSupabaseHeaders()
@@ -479,14 +496,17 @@ window.fetchUserProfileFromSupabase = async function() {
 };
 
 window.saveUserProfileToSupabase = async function(settingsObj) {
+  if (window.viewingAthlete) return false;
   if (!currentUserId || !settingsObj || typeof settingsObj !== "object") return false;
   try {
     const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_PROFILES_TABLE}?on_conflict=google_id`;
+    const displayName = (typeof currentUserName === "string" && currentUserName.trim()) ? currentUserName.trim() : "Ciclista";
     const res = await fetch(url, {
       method: "POST",
       headers: getSupabaseHeaders({ Prefer: "resolution=merge-duplicates,return=minimal" }),
       body: JSON.stringify([{
         google_id: String(currentUserId),
+        display_name: displayName,
         settings: settingsObj,
         updated_at: new Date().toISOString()
       }])
@@ -494,6 +514,108 @@ window.saveUserProfileToSupabase = async function(settingsObj) {
     return res.ok;
   } catch (e) {
     console.warn("Falha ao salvar perfil no Supabase:", e);
+    return false;
+  }
+};
+
+// --- MÓDULO SOCIAL (BUSCA DE CICLISTAS E SEGUIDORES) ---
+window.searchAthletesInSupabase = async function(query) {
+  if (!currentUserId) return [];
+  const q = String(query || "").trim();
+  if (q.length < 2) return [];
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_PROFILES_TABLE}?display_name=ilike.*${encodeURIComponent(q)}*&google_id=neq.${encodeURIComponent(String(currentUserId))}&select=google_id,display_name&limit=20`;
+    const res = await fetch(url, {
+      method: "GET",
+      headers: getSupabaseHeaders()
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows : [];
+  } catch (e) {
+    console.warn("Falha ao buscar ciclistas:", e);
+    return [];
+  }
+};
+
+window.fetchMyFollowsFromSupabase = async function() {
+  if (!currentUserId) return { following: [], followers: [], pendingIncoming: [] };
+  const uid = encodeURIComponent(String(currentUserId));
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_FOLLOWS_TABLE}?or=(follower_id.eq.${uid},target_id.eq.${uid})&order=updated_at.desc`;
+    const res = await fetch(url, {
+      method: "GET",
+      headers: getSupabaseHeaders()
+    });
+    if (!res.ok) return { following: [], followers: [], pendingIncoming: [] };
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return { following: [], followers: [], pendingIncoming: [] };
+
+    const myId = String(currentUserId);
+    const following = rows.filter(r => String(r.follower_id) === myId);
+    const followers = rows.filter(r => String(r.target_id) === myId && r.status === "accepted");
+    const pendingIncoming = rows.filter(r => String(r.target_id) === myId && r.status === "pending");
+    return { following, followers, pendingIncoming };
+  } catch (e) {
+    console.warn("Falha ao buscar seguidores:", e);
+    return { following: [], followers: [], pendingIncoming: [] };
+  }
+};
+
+window.requestFollowAthlete = async function(targetId, targetName) {
+  if (!currentUserId || !targetId || String(targetId) === String(currentUserId)) return false;
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_FOLLOWS_TABLE}?on_conflict=follower_id,target_id`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: getSupabaseHeaders({ Prefer: "resolution=merge-duplicates,return=minimal" }),
+      body: JSON.stringify([{
+        follower_id: String(currentUserId),
+        follower_name: (typeof currentUserName === "string" && currentUserName) ? currentUserName : "Ciclista",
+        target_id: String(targetId),
+        target_name: targetName || "Ciclista",
+        status: "pending",
+        updated_at: new Date().toISOString()
+      }])
+    });
+    return res.ok;
+  } catch (e) {
+    console.warn("Falha ao enviar pedido de seguir:", e);
+    return false;
+  }
+};
+
+window.respondFollowRequest = async function(followId, newStatus) {
+  if (!currentUserId || !followId || !["accepted", "rejected"].includes(newStatus)) return false;
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_FOLLOWS_TABLE}?id=eq.${encodeURIComponent(String(followId))}&target_id=eq.${encodeURIComponent(String(currentUserId))}`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: getSupabaseHeaders({ Prefer: "return=minimal" }),
+      body: JSON.stringify({
+        status: newStatus,
+        updated_at: new Date().toISOString()
+      })
+    });
+    return res.ok;
+  } catch (e) {
+    console.warn("Falha ao responder pedido:", e);
+    return false;
+  }
+};
+
+window.unfollowOrRemoveFollow = async function(followId) {
+  if (!currentUserId || !followId) return false;
+  const uid = encodeURIComponent(String(currentUserId));
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_FOLLOWS_TABLE}?id=eq.${encodeURIComponent(String(followId))}&or=(follower_id.eq.${uid},target_id.eq.${uid})`;
+    const res = await fetch(url, {
+      method: "DELETE",
+      headers: getSupabaseHeaders({ Prefer: "return=minimal" })
+    });
+    return res.ok;
+  } catch (e) {
+    console.warn("Falha ao remover vínculo:", e);
     return false;
   }
 };

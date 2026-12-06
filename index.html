@@ -117,16 +117,16 @@
                 </div>
 
                 <div class="aero-menu-row">
-  <label for="totalWeightInput">Peso Total</label>
-  <div style="display:flex; align-items:center; gap:6px;">
-    <div class="input-unit-compact">
-      <input type="number" id="totalWeightInput" value="82" min="45" max="160" step="0.5" onchange="updatePowerEngineParams()">
-      <span>kg</span>
-    </div>
-    <button type="button" onclick="openWeightHistoryModal()" title="Histórico de Peso"
-            style="background:#1e293b; color:#38bdf8; border:1px solid #334155; border-radius:4px; padding:3px 7px; font-size:0.75rem; font-weight:700; cursor:pointer;">+</button>
-  </div>
-</div>
+                  <label for="totalWeightInput">Peso Total</label>
+                  <div style="display:flex; align-items:center; gap:6px;">
+                    <div class="input-unit-compact">
+                      <input type="number" id="totalWeightInput" value="82" min="45" max="160" step="0.5" onchange="updatePowerEngineParams()">
+                      <span>kg</span>
+                    </div>
+                    <button type="button" onclick="openWeightHistoryModal()" title="Histórico de Peso"
+                            style="background:#1e293b; color:#38bdf8; border:1px solid #334155; border-radius:4px; padding:3px 7px; font-size:0.75rem; font-weight:700; cursor:pointer;">+</button>
+                  </div>
+                </div>
 
                 <div class="aero-menu-row">
                   <label for="userHeightInput">Altura</label>
@@ -161,9 +161,14 @@
 
             <div class="dropdown-divider"></div>
 
-            <!-- Importação única de histórico ZIP (uso sob demanda para enviar à nuvem) -->
-            <button type="button" class="submenu-btn" onclick="document.getElementById('zipInput').click()">
-              + Importar ZIP Strava
+            <!-- Importação de atividade avulsa ou histórico completo -->
+            <button type="button" class="submenu-btn"
+                    title="Recomendado: .fit, .fit.gz ou .zip (Garmin 'Exportar arquivo' / Histórico Strava) para manter 100% dos sensores e potência. Também aceita .gpx."
+                    onclick="document.getElementById('zipInput').click()">
+              + Importar Atividade / Histórico
+              <span style="display:block; font-size:0.68rem; color:#94a3b8; font-weight:400; margin-top:2px;">
+                .fit / .zip (Garmin ou Strava) &bull; .gpx
+              </span>
             </button>
             <button type="button" class="submenu-btn danger-text" onclick="clearLocalDatabase()">
               Limpar Cache Local
@@ -178,7 +183,7 @@
     <!-- ÁREA CENTRAL DE TRABALHO (100% LARGURA) -->
     <main class="cockpit-main">
 
-     <input type="file" id="zipInput" accept=".zip,.fit,.gz" ...>
+      <input type="file" id="zipInput" accept=".zip,.fit,.gz,.gpx" style="display: none;">
 
       <div id="loadingCloudArea" style="display: none; text-align: center; padding: 28px 16px; color: #94a3b8; font-size: 0.9rem;">
         Aguardando carregamento das atividades...
@@ -187,7 +192,7 @@
       <div id="statusMsg" class="status-toast"></div>
 
       <div id="progressArea" class="progress-panel" style="display:none;">
-        <h3>A processar telemetria histórica...</h3>
+        <h3>A processar telemetria...</h3>
         <div class="progress-bar-bg"><div class="progress-bar-fill" id="progressFill"></div></div>
         <p id="progressText">A preparar ambiente (aguarde)...</p>
       </div>
@@ -522,9 +527,9 @@
         </div>
 
         <!-- TAB 14: DIAGNÓSTICO & COACH -->
-<div id="treinadorTab" class="tab-panel dynamic-tab" style="display: none;">
-  <div id="treinadorRoot"></div>
-</div>
+        <div id="treinadorTab" class="tab-panel dynamic-tab" style="display: none;">
+          <div id="treinadorRoot"></div>
+        </div>
 
       </div>
     </main>
